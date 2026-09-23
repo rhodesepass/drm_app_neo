@@ -28,6 +28,7 @@
 #include "utils/respath.h"
 #include "prts/prts.h"
 #include "utils/misc.h"
+#include "utils/bmc.h"
 
 /* global variables */
 drm_warpper_t g_drm_warpper;
@@ -159,21 +160,21 @@ int main(int argc, char *argv[]){
     }
 
     // ============ PRTS 计时器 初始化 ===============
-    prts_timer_init(&g_prts_timer);
+    if (prts_timer_init(&g_prts_timer) != 0) return 1;
 
     // ============ 设置 初始化 ===============
     settings_init(&g_settings);
 
     // ============ 图层动画 初始化 ===============
-    layer_animation_init(&g_layer_animation, &g_drm_warpper);
+    if (layer_animation_init(&g_layer_animation, &g_drm_warpper) != 0) return 1;
 
     // ============ Mediaplayer 初始化 ===============
-    drm_warpper_init_layer(
+    if (drm_warpper_init_layer(
         &g_drm_warpper, 
         DRM_WARPPER_LAYER_VIDEO, 
         VIDEO_WIDTH, 
         VIDEO_HEIGHT, 
-    DRM_WARPPER_LAYER_MODE_NV12);
+    DRM_WARPPER_LAYER_MODE_NV12) != 0) return 1;
 
     // 老 FIXME 里那两块"跑 modeset 用"的黑 buffer 已优化掉：video 层惰性
     // 挂载(首帧随 mount 属性一起 commit)，stop 后 disable plane 露出黑背景
@@ -208,7 +209,7 @@ int main(int argc, char *argv[]){
     log_info("Cached assets: %d", g_cacheassets.curr_size);
 
     // ============ OVERLAY 初始化 ===============
-    drm_warpper_init_layer(
+    if (drm_warpper_init_layer(
         &g_drm_warpper,
         DRM_WARPPER_LAYER_OVERLAY,
         UI_WIDTH, UI_HEIGHT,
@@ -217,36 +218,42 @@ int main(int argc, char *argv[]){
 #else
         DRM_WARPPER_LAYER_MODE_ARGB8888
 #endif
-    );
+    ) != 0) return 1;
 
 #if OVERLAY_USE_C8
     // 烘焙段上表(此时 overlay 空,换表不可见)
     c8pal_init(&g_drm_warpper);
 #endif
 
-    overlay_init(&g_overlay, &g_drm_warpper, &g_layer_animation);
+    if (overlay_init(&g_overlay, &g_drm_warpper, &g_layer_animation) != 0) return 1;
 
     // ============ PRTS 初始化===============
     prts_init(&g_prts, &g_overlay);
 
     // ============ APPS 初始化 ===============
-    apps_init(&g_apps, &g_prts);
+    if (apps_init(&g_apps, &g_prts) != 0) return 1;
 
     // ============ LVGL 初始化 ===============
-    drm_warpper_init_layer(
+    if (drm_warpper_init_layer(
         &g_drm_warpper, 
         DRM_WARPPER_LAYER_UI, 
         UI_WIDTH, UI_HEIGHT, 
         DRM_WARPPER_LAYER_MODE_RGB565
-    );
+    ) != 0) return 1;
 
-    lvgl_drm_warp_init(&g_lvgl_drm_warp, &g_drm_warpper,&g_layer_animation,&g_prts,&g_apps);
+    if (lvgl_drm_warp_init(&g_lvgl_drm_warp, &g_drm_warpper,&g_layer_animation,&g_prts,&g_apps) != 0) {
+        log_error("LVGL initialization failed; leaving BMC in recovery-safe mode");
+        return 1;
+    }
     // drm_warpper_set_layer_coord(&g_drm_warpper, DRM_WARPPER_LAYER_UI, 0, SCREEN_HEIGHT);
     // drm_warpper_set_layer_coord(&g_drm_warpper, DRM_WARPPER_LAYER_OVERLAY, OVERLAY_WIDTH, 0);
 
 
     // ============ 主循环 ===============
     while(g_running){
+        if (bmc_boot_ready_poll(atomic_load(&g_lvgl_drm_warp.frame_ready) &&
+                                atomic_load(&g_lvgl_drm_warp.running)) > 0)
+            log_info("BMC acknowledged complete application startup");
 #ifndef _WIN32
         int status;
         pid_t pid;

@@ -16,6 +16,7 @@
 #include "utils/settings.h"
 #include "utils/log.h"
 #include "utils/misc.h"
+#include "utils/bmc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -343,15 +344,26 @@ const char *ui_backend_sysinfo_text(void)
     }
     call_cnt = 1;
     char mem[512] = {0}, os[512] = {0};
+    char version[64], voltage[32], capacity[16], state[32];
+    if (bmc_read_attribute("bmc_version", version, sizeof(version)) < 0)
+        snprintf(version, sizeof(version), "未知");
+    if (bmc_read_attribute("voltage_now", voltage, sizeof(voltage)) < 0)
+        snprintf(voltage, sizeof(voltage), "未知");
+    if (bmc_read_attribute("capacity", capacity, sizeof(capacity)) < 0)
+        snprintf(capacity, sizeof(capacity), "未知");
+    if (bmc_read_attribute("power_state", state, sizeof(state)) < 0)
+        snprintf(state, sizeof(state), "未知");
     read_head_lines("/proc/meminfo", mem, sizeof(mem), 3);
     read_head_lines("/etc/os-release", os, sizeof(os), 2);
     snprintf(buf, sizeof(buf),
              "罗德岛电子通行认证程序-代号:%s\n"
              "版本号: %s 校验码: %08X\n"
              "程序生成时间: %s\n"
+             "BMC: %s 电源状态: %s\n"
+             "电量: %s%% 电压: %s uV\n"
              "%s%s%s",
              APP_SUBCODENAME, APP_VERSION_STRING, crc32_file("/proc/self/exe"),
-             COMPILE_TIME, mem, os, APP_ABOUT_MSG);
+             COMPILE_TIME, version, state, capacity, voltage, mem, os, APP_ABOUT_MSG);
     return buf;
 }
 

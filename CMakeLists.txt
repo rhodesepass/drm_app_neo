@@ -232,6 +232,7 @@ set(EPASS_SOURCES
   src/utils/cJSON.c
   src/utils/uuid.c
   src/utils/misc.c
+  src/utils/bmc.c
   src/utils/imgscale.c
 )
 
