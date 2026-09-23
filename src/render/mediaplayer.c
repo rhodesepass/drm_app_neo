@@ -29,6 +29,7 @@
 
 #include <srgnvdec/vdec.h>
 #include <srgnvdec/stream.h>
+#include <srgnvdec/playback.h>
 /*
  * 链错配置的库时控制结构体布局对不上，编译器不会吭声，真机上才炸 —— CMake
  * 已在 configure 期校验过一道，这里再挡住绕过 CMake 的手写构建。
@@ -42,6 +43,7 @@
 /* 设备后端的会话私有状态（mediaplayer_t.priv） */
 typedef struct {
     struct srgnvdec_stream *stream;
+    struct srgnvdec_playback *playback;
     struct srgnvdec_stream_info info;
     uint32_t           fb_ids[VDEC_PP_MAX_FRAMES];
     uint32_t           gem_handles[VDEC_PP_MAX_FRAMES];
@@ -55,13 +57,21 @@ typedef struct {
     /* 借出去未归还的帧,按活动池 slot 索引(item 回流时凭 slot 归还) */
     struct vdec_frame  *inflight[VDEC_PP_MAX_FRAMES];
 
-    /* 解码线程 → pacer 的待上屏帧；容量 = smooth_bufs + 1(在手的那格) */
+    /* 解码线程 → pacer 的待上屏帧。 */
     spsc_bq_t          smooth_q;
+    spsc_bq_t          dropped_q;
+    bool               dropped_q_ready;
     bool               smooth_q_ready;
     pthread_t          pacer_thread;
     bool               pacer_started;
     unsigned int       smooth_bufs;
 } mp_dev_priv_t;
+
+typedef struct {
+    drm_warpper_queue_item_t item;
+    int64_t pts_us;
+    int64_t duration_us;
+} mp_timed_item_t;
 
 // main.c 提供，按解码尺寸记录 video 层挂载几何(720 档旧素材走 DEFE 放大)
 extern int video_layer_ensure_mount(int src_w, int src_h);
@@ -137,7 +147,9 @@ static void mp_reclaim_free_items(mediaplayer_t *mp)
     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
     drm_warpper_queue_item_t *item;
 
-    while (drm_warpper_try_dequeue_free_item(mp->drm_warpper,
+    while ((p->dropped_q_ready &&
+            spsc_bq_try_pop(&p->dropped_q, (void **)&item) == 0) ||
+           drm_warpper_try_dequeue_free_item(mp->drm_warpper,
                                              DRM_WARPPER_LAYER_VIDEO,
                                              &item) == 0) {
         uintptr_t ud = (uintptr_t)item->userdata;
@@ -155,23 +167,31 @@ static void mp_reclaim_free_items(mediaplayer_t *mp)
     }
 }
 
-/*
- * 睡到下一个档期，并把 *next 推到再下一个。*next==0 = 首帧：不睡，
- * 档期从当下起算。smooth_bufs=0 的解码线程与 pacer 线程共用。
- */
-static void mp_pace_wait(mediaplayer_t *mp, long long *next)
+static int mp_playback_cancel(void *arg)
 {
-    long long now = mp_get_now_us();
+    mediaplayer_t *mp = arg;
+    int stop;
 
-    if (!*next)
-        *next = now;
-    else if (now < *next)
-        usleep(*next - now);
-    else if (now > *next + 2 * 1000 * 1000) {
-        log_warn("can't keep up, delay: %lld us", now - *next);
-        *next = now;
+    pthread_rwlock_rdlock(&mp->thread.rwlock);
+    stop = mp->thread.requested_stop;
+    pthread_rwlock_unlock(&mp->thread.rwlock);
+    return stop;
+}
+
+static void mp_playback_error(mediaplayer_t *mp)
+{
+    mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
+
+    pthread_rwlock_wrlock(&mp->thread.rwlock);
+    if (!mp->thread.requested_stop) {
+        mp->thread.state |= MEDIAPLAYER_DECODER_ERROR;
+        mp->thread.requested_stop = 1;
+        log_error("playback clock/audio failed");
     }
-    *next += mp->frame_duration_us;
+    pthread_rwlock_unlock(&mp->thread.rwlock);
+    srgnvdec_playback_pause(p->playback, true);
+    if (p->smooth_q_ready)
+        spsc_bq_close(&p->smooth_q);
 }
 
 /*
@@ -182,13 +202,15 @@ static drm_warpper_queue_item_t *mp_make_frame_item(mediaplayer_t *mp,
                                                     struct vdec_frame *f)
 {
     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
-    drm_warpper_queue_item_t *item = malloc(sizeof(*item));
+    mp_timed_item_t *timed = calloc(1, sizeof(*timed));
+    drm_warpper_queue_item_t *item = timed ? &timed->item : NULL;
 
     if (!item) {
         log_error("malloc err");
         return NULL;
     }
-    memset(item, 0, sizeof(*item));
+    timed->pts_us = f->pts_us;
+    timed->duration_us = f->duration_us;
     item->type = DRM_WARPPER_ITEM_FLIP_FB;
     item->fb_id = p->fb_ids[f->slot];
     item->userdata = slot_to_userdata(mp, f->slot);
@@ -204,9 +226,7 @@ static drm_warpper_queue_item_t *mp_make_frame_item(mediaplayer_t *mp,
 /*
  * pacer 线程(仅 smooth_bufs>0 时存在)：smooth_q → drm 显示队列，定速。
  *
- * 必须先睡档期再取帧：pacer 手上不留货，待发的 capture 格才恰好等于 ring
- * 深度，cap_count += smooth_bufs 的账才平。反过来(先取后睡)会白攥一帧过
- * 一个档期，等于凭空多吃一格。
+ * 取出后按该帧 PTS 等待，池预算额外保留 pacer 手中的一帧。
  *
  * 不碰 dpb / items_in_flight，item 照旧经 free_queue 回解码线程回收。
  */
@@ -214,7 +234,6 @@ static void *mp_pacer_thread(void *param)
 {
     mediaplayer_t *mp = (mediaplayer_t *)param;
     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
-    long long next_frame_time = 0;
     unsigned int outputs = 0;
     bool draining = false;
 
@@ -223,9 +242,6 @@ static void *mp_pacer_thread(void *param)
 
     while (1) {
         drm_warpper_queue_item_t *item;
-
-        if (!draining)
-            mp_pace_wait(mp, &next_frame_time);
 
         /* close 后仍会把队里剩的取完才 EPIPE，残帧不会漏成 in_flight */
         if (spsc_bq_pop(&p->smooth_q, (void **)&item) != 0)
@@ -239,14 +255,31 @@ static void *mp_pacer_thread(void *param)
             pthread_rwlock_unlock(&mp->thread.rwlock);
         }
 
+        if (!draining) {
+            mp_timed_item_t *timed = (mp_timed_item_t *)item;
+            int rc = srgnvdec_playback_wait(p->playback, timed->pts_us,
+                        timed->duration_us, mp_playback_cancel, mp);
+
+            if (rc != 0) {
+                if (rc < 0) {
+                    draining = true;
+                    mp_playback_error(mp);
+                    spsc_bq_close(&p->smooth_q);
+                }
+                /* DPB 归还仍由解码线程执行；该队列能容下整个输出池。 */
+                if (spsc_bq_try_push(&p->dropped_q, item) == 0)
+                    continue;
+                log_warn("dropped queue full, forwarding frame for reclaim");
+            }
+        }
+
         drm_warpper_enqueue_display_item(mp->drm_warpper,
                                          DRM_WARPPER_LAYER_VIDEO, item);
 #ifdef MP_TIMING_DEBUG
         // 节拍诊断：定速落后量(正=落后) + ring 存量。存量长期见底 = VE 吞吐
         // 追不上素材帧率，储备只当了通道用，加深 buffer 也救不了(得降帧率)
         if (!draining && ++outputs % 300 == 0)
-            log_info("mp pace: out=%u lag=%lldms ring=%u/%u", outputs,
-                     (long long)(mp_get_now_us() - next_frame_time) / 1000,
+            log_info("mp pace: out=%u ring=%u/%u", outputs,
                      (unsigned int)spsc_bq_count(&p->smooth_q), p->smooth_bufs);
 #else
         (void)outputs;
@@ -279,7 +312,6 @@ static void *mp_decode_thread(void *param)
     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
     unsigned int sample_idx = 0;
     bool pending_flush = false;
-    long long next_frame_time = 0;
     int out;
 
     log_info("==> mp_decode Thread Started! dur=%uus samples=%u",
@@ -395,14 +427,27 @@ static void *mp_decode_thread(void *param)
             /* 交 pacer 定速。ring 满则在此阻塞 = 解码限速阀；
              * 非 0 返回 = 队列已关，stop 中 */
             if (spsc_bq_push(&p->smooth_q, item) != 0) {
+                p->inflight[frame->slot] = NULL;
+                srgnvdec_stream_frame_release(p->stream, frame);
                 mp->items_in_flight--;
                 free(item);
                 break;
             }
         } else {
-            /* 无储备档：自己睡档期再上屏，与拆出 pacer 前逐字等价，
-             * 一格 capture 都不多占 */
-            mp_pace_wait(mp, &next_frame_time);
+            int wait_rc = srgnvdec_playback_wait(p->playback, frame->pts_us,
+                    frame->duration_us, mp_playback_cancel, mp);
+
+            if (wait_rc != 0) {
+                p->inflight[frame->slot] = NULL;
+                srgnvdec_stream_frame_release(p->stream, frame);
+                mp->items_in_flight--;
+                free(item);
+                if (wait_rc < 0) {
+                    mp_playback_error(mp);
+                    break;
+                }
+                continue;
+            }
             mp_reclaim_free_items(mp);
             drm_warpper_enqueue_display_item(mp->drm_warpper,
                                              DRM_WARPPER_LAYER_VIDEO, item);
@@ -417,6 +462,7 @@ static void *mp_decode_thread(void *param)
     return NULL;
 
 decode_error:
+    mp_playback_error(mp);
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     mp->thread.state |= MEDIAPLAYER_DECODER_ERROR | MEDIAPLAYER_DECODER_EXIT;
     pthread_rwlock_unlock(&mp->thread.rwlock);
@@ -425,6 +471,7 @@ decode_error:
     return NULL;
 
 source_lost:
+    mp_playback_error(mp);
     /* 片源(通常 SD 上的视频)读取失败：干净停解码，额外置 SOURCE_LOST 供上层区分 */
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     mp->thread.state |= MEDIAPLAYER_SOURCE_LOST | MEDIAPLAYER_DECODER_ERROR | MEDIAPLAYER_DECODER_EXIT;
@@ -441,6 +488,10 @@ static void mp_close_session(mediaplayer_t *mp)
 
     if (!mp->session_open)
         return;
+
+    srgnvdec_playback_close(p->playback);
+    p->playback = NULL;
+    mp_reclaim_free_items(mp);
 
     /* fb_ids 索引活动池;数量必须在 stream_close(会 detach PP)之前取 */
     {
@@ -461,6 +512,10 @@ static void mp_close_session(mediaplayer_t *mp)
     if (p->smooth_q_ready) {
         spsc_bq_destroy(&p->smooth_q);
         p->smooth_q_ready = false;
+    }
+    if (p->dropped_q_ready) {
+        spsc_bq_destroy(&p->dropped_q);
+        p->dropped_q_ready = false;
     }
     mp->session_open = false;
 }
@@ -560,6 +615,17 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     }
     mp->session_gen++;
     mp->session_open = true;
+    {
+        struct srgnvdec_playback_config playback_config = {
+            .audio = SRGNVDEC_HAVE_AAC && !EPASS_PLATFORM_F1C,
+        };
+
+        if (srgnvdec_playback_open(&p->playback, mp->input_path,
+                                   &playback_config) < 0) {
+            log_error("playback open err: %s", strerror(errno));
+            goto error;
+        }
+    }
     p->info = *info;
     mp->frame_width = (int)info->coded_width;
     mp->frame_height = (int)info->coded_height;
@@ -597,9 +663,11 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
         /* 平滑储备是解码正确性预算之外的额外格，钳制之后再叠 —— 否则大内存
          * 机型的储备会被 720 档的 cap_max 吃掉，等于白配 */
         p->smooth_bufs = mp_smooth_bufs();
-        if (cap_count + p->smooth_bufs > VDEC_PP_MAX_FRAMES)
-            p->smooth_bufs = VDEC_PP_MAX_FRAMES - cap_count;
-        cap_count += p->smooth_bufs;
+        if (cap_count + 1 >= VDEC_PP_MAX_FRAMES)
+            p->smooth_bufs = 0;
+        else if (cap_count + p->smooth_bufs + 1 > VDEC_PP_MAX_FRAMES)
+            p->smooth_bufs = VDEC_PP_MAX_FRAMES - cap_count - 1;
+        cap_count += p->smooth_bufs + (p->smooth_bufs != 0);
     }
 
     /*
@@ -607,7 +675,7 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
      * (在屏1 + 入队未上屏1 = MP_PP_HOLD)连同平滑储备一并对冲掉——这些帧现在
      * 活在 PP 池,解码 cap 只需留到 DPB 参考逻辑放行,净 CMA ≈ 不变。
      */
-    pp_out_count = MP_PP_HOLD + p->smooth_bufs;
+    pp_out_count = MP_PP_HOLD + p->smooth_bufs + (p->smooth_bufs != 0);
     if (!vdec_transform_is_identity(&p->tform)) {
         unsigned int reclaim = pp_out_count;
 
@@ -617,9 +685,11 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
             cap_count = cap_floor;
     }
 
-    /* ring 深度 == smooth_bufs：待发格数 = ring + 解码线程手里那格，比原路径
-     * (只有手里那格)恰好多 smooth_bufs 格，与上面 cap_count 的加法对上 */
+    /* 待发帧占 ring、解码线程和 pacer 手中三处，预算已计入。 */
     if (p->smooth_bufs) {
+        if (spsc_bq_init(&p->dropped_q, VDEC_PP_MAX_FRAMES) != 0)
+            goto error;
+        p->dropped_q_ready = true;
         if (spsc_bq_init(&p->smooth_q, p->smooth_bufs) != 0) {
             log_error("smooth queue init err");
             goto error;
@@ -740,6 +810,7 @@ int mediaplayer_stop(mediaplayer_t *mp)
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     mp->thread.requested_stop = 1;
     pthread_rwlock_unlock(&mp->thread.rwlock);
+    srgnvdec_playback_pause(p->playback, true);
 
     /* 解码线程可能正阻塞在 smooth_q push 上，光置 requested_stop 叫不醒它；
      * 关队列同时放走两边。pacer 会把队里残帧取完(不再定速)才收工，

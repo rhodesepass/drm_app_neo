@@ -71,7 +71,11 @@ int apps_init(apps_t *apps, prts_t *prts) {
 
 #ifndef _WIN32
     atomic_store(&apps->ipc_running, 1);
-    pthread_create(&apps->ipc_thread, NULL, apps_ipc_server_thread, apps);
+    if (pthread_create(&apps->ipc_thread, NULL, apps_ipc_server_thread, apps) != 0) {
+        atomic_store(&apps->ipc_running, 0);
+        log_error("failed to create apps IPC thread");
+        return -1;
+    }
 #endif
 
     log_info("==> Apps Initalized! %d apps loaded", apps->app_count);

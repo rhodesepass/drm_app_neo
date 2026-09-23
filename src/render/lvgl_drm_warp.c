@@ -52,6 +52,8 @@ static void lvgl_drm_warp_flush_cb(lv_display_t * disp, const lv_area_t * area, 
         src += line_bytes;
     }
 
+    if (lv_display_flush_is_last(disp))
+        atomic_store(&lvgl_drm_warp->frame_ready, 1);
     lv_display_flush_ready(disp);
 }
 
@@ -77,15 +79,18 @@ static void screen_key_event_cb(uint32_t key){
 void ui_hook_input_mute(bool mute){
     key_enc_evdev_mute(mute);
 }
-void lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper,layer_animation_t *layer_animation,prts_t *prts,apps_t *apps){
+int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper,layer_animation_t *layer_animation,prts_t *prts,apps_t *apps){
 
     lvgl_drm_warp->drm_warpper = drm_warpper;
     lvgl_drm_warp->layer_animation = layer_animation;
+    atomic_store(&lvgl_drm_warp->frame_ready, 0);
 
     // 单 buffer 直绘(同 overlay)：只分配一块扫描 FB，挂载一次后不走 flip 队列。
-    drm_warpper_allocate_buffer(drm_warpper, DRM_WARPPER_LAYER_UI, &lvgl_drm_warp->ui_buf);
+    if (drm_warpper_allocate_buffer(drm_warpper, DRM_WARPPER_LAYER_UI, &lvgl_drm_warp->ui_buf) != 0)
+        return -1;
     memset(lvgl_drm_warp->ui_buf.vaddr, 0, lvgl_drm_warp->ui_buf.size);
-    drm_warpper_mount_layer(drm_warpper, DRM_WARPPER_LAYER_UI, 0, SCREEN_HEIGHT, &lvgl_drm_warp->ui_buf);
+    if (drm_warpper_mount_layer(drm_warpper, DRM_WARPPER_LAYER_UI, 0, SCREEN_HEIGHT, &lvgl_drm_warp->ui_buf) != 0)
+        return -1;
 
     lv_init();
     lv_tick_set_cb(lvgl_drm_warp_tick_get_cb);
@@ -93,9 +98,11 @@ void lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warppe
     // partial 绘制暂存：约 1/10 屏，够容纳单次脏区渲染，超出部分 LVGL 自动分块多次 flush。
     const size_t partial_sz = (size_t)UI_WIDTH * (UI_HEIGHT / 10) * 2;
     lvgl_drm_warp->partial_buf = malloc(partial_sz);
+    if (!lvgl_drm_warp->partial_buf) return -1;
 
     lv_display_t * disp;
     disp = lv_display_create(UI_WIDTH, UI_HEIGHT);
+    if (!disp) return -1;
     lv_display_set_buffers(disp,
         lvgl_drm_warp->partial_buf,
         NULL,
@@ -111,7 +118,7 @@ void lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warppe
     lvgl_drm_warp->key_enc_evdev.input_cb = screen_key_event_cb;
     /* dev_path 置空：扫描所有 /dev/input/event* 中带导航键的设备 */
     lvgl_drm_warp->key_enc_evdev.dev_path[0] = '\0';
-    key_enc_evdev_init(&lvgl_drm_warp->key_enc_evdev);
+    if (!key_enc_evdev_init(&lvgl_drm_warp->key_enc_evdev)) return -1;
     lvgl_drm_warp->keypad_indev = lvgl_drm_warp->key_enc_evdev.indev;
 
     // 手写 UI 起步：字体 -> 后端数据/动作 -> 平面滑动绑定 -> 建屏 -> 绑定导航 group。
@@ -125,7 +132,7 @@ void lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warppe
 
     // 跨线程服务桥 (告警/确认队列 + timer) 与电量/IPC 组件
     ui_services_init();
-    ui_battery_init();
+    if (ui_battery_init() != 0) return -1;
     ui_ipc_helper_init();
     ui_preview_start();   // 命令行 `preview` 时轮播弹窗预览,否则 no-op
 
@@ -133,17 +140,17 @@ void lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warppe
     if (pthread_create(&lvgl_drm_warp->lvgl_thread, NULL, lvgl_drm_warp_thread_entry, lvgl_drm_warp) != 0) {
         log_error("Failed to create LVGL thread");
         atomic_store(&lvgl_drm_warp->running, 0);
-        return;
+        return -1;
     }
     log_info("==> LVGL warpper Initalized!");
+    return 0;
 }
 
 void lvgl_drm_warp_destroy(lvgl_drm_warp_t *lvgl_drm_warp){
-    drm_warpper_free_buffer(lvgl_drm_warp->drm_warpper, DRM_WARPPER_LAYER_UI, &lvgl_drm_warp->ui_buf);
-    free(lvgl_drm_warp->partial_buf);
-
     atomic_store(&lvgl_drm_warp->running, 0);
     pthread_join(lvgl_drm_warp->lvgl_thread, NULL);
+    drm_warpper_free_buffer(lvgl_drm_warp->drm_warpper, DRM_WARPPER_LAYER_UI, &lvgl_drm_warp->ui_buf);
+    free(lvgl_drm_warp->partial_buf);
     key_enc_evdev_destroy(&lvgl_drm_warp->key_enc_evdev);
     ui_services_destroy();
     ui_battery_destroy();

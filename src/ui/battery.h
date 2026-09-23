@@ -1,4 +1,4 @@
 #pragma once
 
-void ui_battery_init();
+int ui_battery_init(void);
 void ui_battery_destroy();
