@@ -3,6 +3,7 @@
 #include "config.h"
 #include "ui_metrics.h"
 #include "styles.h"
+#include "ui_backend.h"
 #include "utils/log.h"
 
 #include <stdint.h>
@@ -18,6 +19,7 @@
 #include "screens/screen_warning.h"
 #include "screens/screen_confirm.h"
 #include "screens/screen_usbselect.h"
+#include "screens/screen_lockhint.h"
 
 typedef lv_obj_t *(*screen_create_fn)(void);
 typedef void (*screen_tick_fn)(void);
@@ -90,6 +92,7 @@ static void register_screens(void)
     s_screens[SCREEN_WARNING]    = (screen_entry_t){ screen_warning_create,    NULL,                   NULL, UI_WARNING_Y, false };
     s_screens[SCREEN_CONFIRM]    = (screen_entry_t){ screen_confirm_create,    NULL,                   NULL, UI_CONFIRM_Y, false };
     s_screens[SCREEN_USBSELECT]  = (screen_entry_t){ screen_usbselect_create,  NULL,                   NULL, UI_USBSELECT_Y, false };
+    s_screens[SCREEN_LOCKHINT]   = (screen_entry_t){ screen_lockhint_create,   NULL,                   NULL, UI_LOCKHINT_Y, false };
 }
 
 // 瞬切内容，不做 LVGL 软件过渡。过渡观感交给硬件图层 Y 滑动(ui_plane_move)：
@@ -143,6 +146,67 @@ static void plane_unpark(void)
 {
     if (!s_parked) return;
     s_parked = false;
+}
+
+// ============ 主界面菜单锁 ============
+// 主展示(spinner)态下按键防误触：单击 KEY1 呼出屏幕下侧提示条，再次长按 KEY1
+// 满设定时长即放行按键；解锁后无操作超过设定时间自动回锁，并弹一次"已锁定"提示。
+#define UI_LOCK_ARM_TIMEOUT  4000   // 呼出后一直没长按: 收回提示条(仍锁定)
+#define UI_LOCK_NOTICE_MS    2000   // "已锁定"提示停留时长
+#define UI_LOCK_INTERRUPT_MS 1500   // "解锁中断"提示停留时长
+
+static struct {
+    bool     active;         // 锁定生效 (仅在主展示态有意义)
+    bool     holding;        // 正在长按计时
+    bool     rised;          // 提示条已露出
+    bool     notice;         // 露出的是"已锁定"提示(非解锁提示)
+    bool     notice_pending; // 已回锁, 等回到主展示再补提示
+    bool     interrupted;    // 长按中途松开: 正在显示"解锁中断"
+    uint32_t start_ms;       // 本次长按起点
+    uint32_t arm_ms;         // 提示条露出时刻 (超时收回用)
+    uint32_t last_act_ms;    // 解锁态最近一次按键时刻 (自动回锁计时)
+} s_lock;
+
+static void lock_tick(void);
+
+// LVGL 的 lv_indev_active() 对 encoder 类型通常为 NULL，需按类型遍历取当前 indev。
+static lv_indev_t *encoder_indev(void)
+{
+    lv_indev_t *i = lv_indev_get_next(NULL);
+    while (i) {
+        if (lv_indev_get_type(i) == LV_INDEV_TYPE_ENCODER) return i;
+        i = lv_indev_get_next(i);
+    }
+    return NULL;
+}
+
+// 呼出解锁条：屏内容在屏外重绘(可见区无撕裂)，再把 UI 平面滑到底边露出这一条。
+static void lockhint_raise(void)
+{
+    screen_entry_t *e = &s_screens[SCREEN_LOCKHINT];
+    if (!e->obj) {
+        e->obj = e->create();
+    }
+    if (!e->obj) return;
+
+    plane_unpark();
+    load_now(SCREEN_LOCKHINT);
+    ui_plane_move(SCREEN_HEIGHT, UI_LOCKHINT_Y, 200 * 1000, 0);
+    s_current = SCREEN_LOCKHINT;
+    s_lock.rised = true;
+    s_lock.arm_ms = lv_tick_get();
+}
+
+// 收回解锁条，回到主展示隐藏态。
+static void lockhint_drop(void)
+{
+    if (!s_lock.rised) return;
+    s_lock.rised = false;
+    s_lock.holding = false;
+    s_lock.notice = false;
+    ui_plane_move(UI_LOCKHINT_Y, SCREEN_HEIGHT, 150 * 1000, 0);
+    s_current = SCREEN_SPINNER;
+    plane_park();
 }
 
 // ---- 过渡幕帘 ----
@@ -256,6 +320,9 @@ void screens_init(void)
 
     // 开机即隐藏态：直接停掉 spinner 动画，第一次按键前不必空转重画。
     plane_park();
+
+    // 主展示态默认上锁：防背包挂载时的误触。
+    s_lock.active = true;
 }
 
 void screen_show(screen_id_t id)
@@ -266,6 +333,12 @@ void screen_show(screen_id_t id)
     }
     if (id == s_current) {
         return;
+    }
+
+    // 回到主展示(非解锁条滑出路径)即重新上锁
+    if (id == SCREEN_SPINNER && s_current != SCREEN_LOCKHINT) {
+        s_lock.active = true;
+        s_lock.notice_pending = false;
     }
 
     // 导航按钮用 LV_EVENT_PRESSED 触发切屏，切走后该按钮收不到 RELEASED，
@@ -306,6 +379,7 @@ void screen_show(screen_id_t id)
 
 void screens_tick(void)
 {
+    lock_tick();
     if (s_screens[s_current].tick) {
         s_screens[s_current].tick();
     }
@@ -322,6 +396,67 @@ void screens_rebuild(screen_id_t id)
     s_screens[id].rebuild_pending = true;
 }
 
+static void lock_tick(void)
+{
+    uint32_t now = lv_tick_get();
+
+    if (!s_lock.active) {
+        // 解锁态：无操作超过设定时间 -> 自动回锁
+        if (lv_tick_elaps(s_lock.last_act_ms) < ui_backend_auto_lock_ms()) return;
+        s_lock.active = true;
+        s_lock.notice_pending = true;
+    }
+
+    // "解锁中断"停留到期：收起弹窗，本次解锁流程结束
+    if (s_lock.interrupted) {
+        if (lv_tick_elaps(s_lock.arm_ms) >= UI_LOCK_INTERRUPT_MS) {
+            s_lock.interrupted = false;
+            lockhint_drop();
+        }
+        return;
+    }
+
+    // 回锁后回到主展示，补一次"已锁定"提示
+    if (s_lock.notice_pending && s_current == SCREEN_SPINNER && !s_lock.rised) {
+        s_lock.notice_pending = false;
+        s_lock.notice = true;
+        screen_lockhint_set_notice();
+        lockhint_raise();
+        return;
+    }
+
+    if (s_lock.rised && !s_lock.holding &&
+        lv_tick_elaps(s_lock.arm_ms) >=
+            (s_lock.notice ? UI_LOCK_NOTICE_MS : UI_LOCK_ARM_TIMEOUT)) {
+        lockhint_drop();   // 提示到期：收回，锁定状态不变
+        return;
+    }
+    if (!s_lock.holding) return;
+
+    lv_indev_t *indev = encoder_indev();
+    uint32_t elapsed = lv_tick_elaps(s_lock.start_ms);
+    uint32_t hold_ms = ui_backend_unlock_hold_ms();
+    bool pressed = indev && lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED;
+
+    if (elapsed >= hold_ms) {
+        s_lock.holding = false;
+        s_lock.active = false;               // 解锁：本次按键开始放行
+        s_lock.last_act_ms = now;            // 从这一刻起算自动回锁
+        screen_lockhint_set_state(false, 0, hold_ms);
+        lockhint_drop();
+        return;
+    }
+    if (!pressed) {
+        // 长按中途松开：进度归零、提示解锁中断，短暂停留后收起弹窗
+        s_lock.holding = false;
+        s_lock.interrupted = true;
+        s_lock.arm_ms = now;
+        screen_lockhint_set_interrupted();
+        return;
+    }
+    screen_lockhint_set_state(true, elapsed, hold_ms);
+}
+
 // ============ 按键导航状态机 (原 scr_transition.c::screen_key_event_cb) ============
 //
 // 平台无关的导航策略；屏切换统一走 screen_show，平台服务走 ui_hook_*。
@@ -329,6 +464,25 @@ void screens_rebuild(screen_id_t id)
 
 void screens_handle_key(uint32_t key)
 {
+    // 主界面菜单锁：锁定态吞掉全部按键(含关机键)，只认 KEY1 的"单击呼出 + 再次长按"
+    if (s_lock.active) {
+        if (s_current == SCREEN_SPINNER && key == LV_KEY_LEFT) {
+            s_lock.notice = false;
+            s_lock.notice_pending = false;
+            s_lock.interrupted = false;
+            screen_lockhint_set_state(false, 0, ui_backend_unlock_hold_ms());
+            lockhint_raise();
+        } else if (s_current == SCREEN_LOCKHINT && key == LV_KEY_LEFT) {
+            s_lock.notice = false;
+            s_lock.interrupted = false;
+            s_lock.holding = true;
+            s_lock.start_ms = lv_tick_get();
+        }
+        return;
+    }
+
+    s_lock.last_act_ms = lv_tick_get();   // 解锁态有操作: 重置自动回锁计时
+
     if (key == LV_KEY_END) {
         ui_hook_shutdown_request();
     }

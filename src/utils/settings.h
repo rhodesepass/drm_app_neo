@@ -21,6 +21,8 @@ typedef struct {
     usb_mode_t usb_mode;
     settings_ctrl_word_t ctrl_word;
     uint8_t theme_id;     // 配色方案索引 (见 ui_theme 预设表, 0=深色)
+    uint8_t auto_lock_idx;   // 主界面菜单锁: 解锁后自动回锁时间档位
+    uint8_t unlock_hold_idx; // 主界面菜单锁: 长按解锁时长档位
     pthread_mutex_t mtx;
 } settings_t;
 
