@@ -220,6 +220,44 @@ void ui_backend_theme_set(int id)
     ui_theme_apply(id);
 }
 
+// ---- 主界面菜单锁: 自动回锁 / 长按解锁时长 ----
+static const uint32_t k_auto_lock_ms[]   = { 10u*1000, 30u*1000, 60u*1000, 180u*1000, 300u*1000 };
+static const uint32_t k_unlock_hold_ms[] = { 1000u, 2000u, 3000u, 4000u, 5000u };
+#define AUTO_LOCK_OPT_CNT   ((int)(sizeof(k_auto_lock_ms) / sizeof(k_auto_lock_ms[0])))
+#define UNLOCK_HOLD_OPT_CNT ((int)(sizeof(k_unlock_hold_ms) / sizeof(k_unlock_hold_ms[0])))
+
+int ui_backend_auto_lock_get(void) { return (int)g_settings.auto_lock_idx; }
+void ui_backend_auto_lock_set(int v)
+{
+    if (v < 0 || v >= AUTO_LOCK_OPT_CNT) return;
+    settings_lock(&g_settings);
+    g_settings.auto_lock_idx = (uint8_t)v;
+    settings_unlock(&g_settings);
+    settings_update(&g_settings);
+}
+uint32_t ui_backend_auto_lock_ms(void)
+{
+    int i = (int)g_settings.auto_lock_idx;
+    if (i < 0 || i >= AUTO_LOCK_OPT_CNT) i = 0;
+    return k_auto_lock_ms[i];
+}
+int ui_backend_unlock_hold_get(void) { return (int)g_settings.unlock_hold_idx; }
+void ui_backend_unlock_hold_set(int v)
+{
+    if (v < 0 || v >= UNLOCK_HOLD_OPT_CNT) return;
+    settings_lock(&g_settings);
+    g_settings.unlock_hold_idx = (uint8_t)v;
+    settings_unlock(&g_settings);
+    settings_update(&g_settings);
+}
+uint32_t ui_backend_unlock_hold_ms(void)
+{
+    int i = (int)g_settings.unlock_hold_idx;
+    if (i < 0 || i >= UNLOCK_HOLD_OPT_CNT) i = 2;
+    return k_unlock_hold_ms[i];
+}
+
+
 // ================= 存储 / sysinfo (原 actions_sysinfo.c) =================
 static uint64_t fs_avail(const char *mp) { return fs_avail_bytes(mp); }
 static uint64_t fs_total(const char *mp) { return fs_total_bytes(mp); }

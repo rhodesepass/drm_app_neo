@@ -24,6 +24,7 @@ typedef enum {
     SCREEN_WARNING,
     SCREEN_CONFIRM,
     SCREEN_USBSELECT,
+    SCREEN_LOCKHINT,
     SCREEN_COUNT
 } screen_id_t;
 

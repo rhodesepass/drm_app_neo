@@ -21,6 +21,7 @@
 #define UI_ICON_SUN "\uf185"
 #define UI_ICON_CAT "\uf6be"
 #define UI_ICON_LOCATION_CROSSHAIRS "\uf601"
+#define UI_ICON_LOCK "\uf023"
 #define UI_ICON_XMARK "\uf00d"
 #define UI_ICON_CHECK "\uf00c"
 #define UI_ICON_QUESTION "\x3f"

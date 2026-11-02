@@ -108,6 +108,8 @@ void settings_init(settings_t *settings){
     settings->ctrl_word.lowbat_trip = 1;
     settings->ctrl_word.no_intro_block = 0;
     settings->ctrl_word.no_overlay_block = 0;
+    settings->auto_lock_idx = 0;   // 10 秒后自动回锁
+    settings->unlock_hold_idx = 2; // 长按 3 秒解锁
     settings->theme_id = 0;
     pthread_mutex_init(&settings->mtx, NULL);
     settings_save(settings);

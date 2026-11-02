@@ -38,7 +38,7 @@
 // ========== Settings Configuration ==========
 #define SETTINGS_FILE_PATH "/root/epass_cfg.bin"
 #define SETTINGS_MAGIC 0x45504153434F4E46
-#define SETTINGS_VERSION 4
+#define SETTINGS_VERSION 5
 #define SETTINGS_BRIGHTNESS_PATH "/sys/class/backlight/backlight/brightness"
 
 // 文件管理器上次浏览目录 (lv_fs 带盘符路径, 如 "A:/root/xxx/")。跨重启恢复。
@@ -131,6 +131,7 @@
     #define UI_SPINNER_INTRO_Y 580
     #define UI_MAINMENU_Y 190
     #define UI_WARNING_Y 565
+    #define UI_LOCKHINT_Y (UI_HEIGHT - 100)
     #define UI_CONFIRM_Y (UI_HEIGHT - 125)
     #define UI_USBSELECT_Y (UI_HEIGHT - 190)
 
@@ -171,6 +172,7 @@
     #define UI_SPINNER_INTRO_Y 1160
     #define UI_MAINMENU_Y 380
     #define UI_WARNING_Y 1130
+    #define UI_LOCKHINT_Y (UI_HEIGHT - 200)
     #define UI_CONFIRM_Y (UI_HEIGHT - 250)
     #define UI_USBSELECT_Y (UI_HEIGHT - 380)
 

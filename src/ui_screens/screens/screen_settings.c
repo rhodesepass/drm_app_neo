@@ -24,6 +24,7 @@ static const char *theme_options(void)
 
 static struct {
     lv_obj_t *sw_mode, *sw_int, *theme;   // 下拉
+    lv_obj_t *auto_lock, *hold;           // 主界面菜单锁: 自动回锁 / 长按解锁时长
 } self;
 
 // ---- 开关回调 ----
@@ -34,6 +35,8 @@ static void on_no_overlay(lv_event_t *e){ ui_backend_no_overlay_set(lv_obj_has_s
 static void on_sw_mode(lv_event_t *e)   { ui_backend_sw_mode_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
 static void on_sw_int(lv_event_t *e)    { ui_backend_sw_interval_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
 static void on_theme(lv_event_t *e)     { ui_backend_theme_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
+static void on_auto_lock(lv_event_t *e) { ui_backend_auto_lock_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
+static void on_unlock_hold(lv_event_t *e){ ui_backend_unlock_hold_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
 // ---- 按钮 ----
 static void on_clear_cache(lv_event_t *e){ (void)e; /* 占位键: 吸收进设置屏首个 release，避免误触 slider */ }
 static void on_usb_reset(lv_event_t *e)  { (void)e; ui_backend_usb_reset(); }
@@ -75,13 +78,19 @@ lv_obj_t *screen_settings_create(void)
     make_switch(root, 93,  "(切换时)跳过入场动画",   ui_backend_no_intro_get(),     on_no_intro);
     make_switch(root, 136, "(切换时)不显示信息层",   ui_backend_no_overlay_get(),   on_no_overlay);
 
-    self.sw_mode = make_dropdown(root, 23, 211, 151, 175, "切换模式",
+    self.sw_mode = make_dropdown(root, 23, 198, 151, 167, "切换模式",
                                  "顺序播放\n随机播放\n手动切换", ui_backend_sw_mode_get(), on_sw_mode);
-    self.sw_int  = make_dropdown(root, 195, 210, 144, 175, "自动切换间隔",
+    self.sw_int  = make_dropdown(root, 195, 197, 144, 167, "自动切换间隔",
                                  "1分钟\n3分钟\n5分钟\n10分钟\n30分钟", ui_backend_sw_interval_get(), on_sw_int);
     // USB 模式下拉已废弃：插入时由 usb_aio_handler 弹选择屏（greeter 流程）
-    self.theme   = make_dropdown(root, 23, 292, 151, 263, "主题",
+    self.theme   = make_dropdown(root, 23, 270, 151, 239, "主题",
                                  theme_options(), ui_backend_theme_get(), on_theme);
+    self.auto_lock = make_dropdown(root, 195, 269, 144, 239, "自动锁定时间",
+                                 "10秒\n30秒\n1分钟\n3分钟\n5分钟",
+                                 ui_backend_auto_lock_get(), on_auto_lock);
+    self.hold    = make_dropdown(root, 23, 342, 151, 311, "长按解锁时间",
+                                 "1秒\n2秒\n3秒\n4秒\n5秒",
+                                 ui_backend_unlock_hold_get(), on_unlock_hold);
 
 
     ui_text_button(root, 23, 513, 316, 52, UI_SEM_DANGER, "重置USB模式", on_usb_reset);
@@ -102,4 +111,6 @@ void screen_settings_tick(void)
     sync_dd(self.sw_mode, ui_backend_sw_mode_get());
     sync_dd(self.sw_int,  ui_backend_sw_interval_get());
     sync_dd(self.theme,   ui_backend_theme_get());
+    sync_dd(self.auto_lock, ui_backend_auto_lock_get());
+    sync_dd(self.hold,    ui_backend_unlock_hold_get());
 }
