@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "uuid": "44dd8060-613b-4eaf-b725-1e19d7bfb0ce",
+  "name": "Spine C8 Angel2",
+  "description": "原生 720 绘制，Idle 立绘与背景视频并行；scale=1.8 会裁切横向构图",
+  "screen": "720x1280",
+  "loop": {"file": "loop.mp4"},
+  "transition_in": {"type": "none"},
+  "overlay": {
+    "type": "spine",
+    "options": {
+      "asset": "angel2-idle.spc8",
+      "animation": "Idle",
+      "appear_time": 100000,
+      "duration": 500000,
+      "loop": true,
+      "speed": 1,
+      "scale": 1.8,
+      "x": 0,
+      "y": 0
+    }
+  }
+}

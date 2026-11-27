@@ -101,6 +101,14 @@ typedef struct {
     char path[128];
 } ipc_mediaplayer_video_path_data_t;
 
+// 拆分计数器以保持既有 tag-union 的 4 字节对齐和字段偏移。
+typedef struct {
+    uint32_t active, interactive, pending;
+    char animation[128];
+    float time, duration;
+    uint32_t transitions_low, transitions_high;
+    uint32_t interactions_low, interactions_high;
+} ipc_resp_spine_status_data_t;
 
 // ========== Overlay 子模块 ==========
 // 进行一次过渡排期 - 请求数据。
@@ -193,7 +201,10 @@ typedef enum {
     // app 子模块：重新从磁盘扫描并刷新应用列表。
     IPC_REQ_APPS_RELOAD_LIST = 20,
 
-    IPC_REQ_MAX = 21,
+    IPC_REQ_SPINE_INTERACT = 21,
+    IPC_REQ_SPINE_STATUS = 22,
+
+    IPC_REQ_MAX = 23,
 } ipc_req_type_t;
 
 typedef struct {
@@ -241,6 +252,7 @@ typedef struct {
         ipc_mediaplayer_video_path_data_t mediaplayer_video_path;
         ipc_resp_uix_session_start_data_t uix_session_start;
         ipc_resp_uix_session_poll_data_t uix_session_poll;
+        ipc_resp_spine_status_data_t spine_status;
     };
 } ipc_resp_t;
 

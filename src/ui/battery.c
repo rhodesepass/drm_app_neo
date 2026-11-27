@@ -136,11 +136,8 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
     int charging = sample & 0x100;
     log_debug("battery: %d%% %s", capacity, charging ? "charging" : "discharging");
 
-    char * bat_char;
-    if (charging) {
-        bat_char = UI_BATTERY_CHARGING_CHAR;
-    }
-    else if (capacity <= UI_BATTERY_EMPTY_PERCENT) {
+    const char * bat_char;
+    if (capacity <= UI_BATTERY_EMPTY_PERCENT) {
         bat_char = UI_BATTERY_EMPTY_CHAR;
     }
     else if (capacity <= UI_BATTERY_1_4_PERCENT) {
@@ -155,7 +152,10 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
     else {
         bat_char = UI_BATTERY_FULL_CHAR;
     }
-    lv_label_set_text(g_battery_obj, bat_char);
+    if (charging)
+        lv_label_set_text_fmt(g_battery_obj, "%s %s", UI_BATTERY_CHARGING_CHAR, bat_char);
+    else
+        lv_label_set_text(g_battery_obj, bat_char);
 
     if (!charging && capacity <= UI_BATTERY_EMPTY_PERCENT) {
         g_low_bat_count++;
@@ -192,7 +192,8 @@ int ui_battery_init(void){
 
     g_battery_obj = lv_label_create(lv_layer_top());
     if (!g_battery_obj) return -1;
-    lv_obj_set_pos(g_battery_obj, UI_WIDTH - S(UI_BATTERY_PADDING) - S(UI_BATTERY_SIZE), S(UI_BATTERY_PADDING));
+    lv_obj_align(g_battery_obj, LV_ALIGN_TOP_RIGHT,
+                 -S(UI_BATTERY_PADDING), S(UI_BATTERY_PADDING));
     lv_obj_set_style_text_font(g_battery_obj, font_get(FONT_ICON, UI_BATTERY_SIZE), LV_PART_MAIN);
     lv_obj_set_style_text_color(g_battery_obj, lv_color_hex(0xffffffff), LV_PART_MAIN);
     lv_label_set_text(g_battery_obj, "");

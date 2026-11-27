@@ -51,6 +51,7 @@ int overlay_init(overlay_t* overlay,drm_warpper_t* drm_warpper,layer_animation_t
 int overlay_destroy(overlay_t* overlay);
 
 void overlay_worker_schedule(overlay_t* overlay,void (*func)(void *userdata,int skipped_frames),void* userdata);
+void overlay_worker_schedule_latest(overlay_t* overlay,void (*func)(void *userdata,int skipped_frames),void* userdata);
 
 // 请求终止Overlay，并等待worker处理完资源回收工作。
 void overlay_abort(overlay_t* overlay);

@@ -2,6 +2,11 @@
 #include <utils/log.h>
 
 
+#include <stddef.h>
+
+_Static_assert(offsetof(ipc_resp_t, spine_status) == 4, "IPC response payload offset changed");
+_Static_assert(sizeof(ipc_resp_spine_status_data_t) == 164, "Spine wire status size changed");
+
 size_t calculate_ipc_req_size(ipc_req_type_t type){
     size_t size = sizeof(ipc_req_type_t);
     switch (type){
@@ -63,6 +68,8 @@ size_t calculate_ipc_req_size(ipc_req_type_t type){
         case IPC_REQ_UIX_SESSION_CANCEL:
             size += sizeof(ipc_req_uix_session_data_t);
             break;
+        case IPC_REQ_SPINE_INTERACT:
+        case IPC_REQ_SPINE_STATUS:
         case IPC_REQ_APPS_RELOAD_LIST:
             // No additional data
             break;
@@ -131,6 +138,11 @@ size_t calculate_ipc_resp_size_by_req(ipc_req_type_t type){
             break;
         case IPC_REQ_UIX_SESSION_POLL:
             size += sizeof(ipc_resp_uix_session_poll_data_t);
+            break;
+        case IPC_REQ_SPINE_STATUS:
+            size += sizeof(ipc_resp_spine_status_data_t);
+            break;
+        case IPC_REQ_SPINE_INTERACT:
             break;
         case IPC_REQ_UIX_SESSION_CANCEL:
             // No additional data
@@ -212,6 +224,12 @@ void ipc_print_req_type(ipc_req_type_t type){
             break;
         case IPC_REQ_APPS_RELOAD_LIST:
             log_debug("IPC_REQ_APPS_RELOAD_LIST");
+            break;
+        case IPC_REQ_SPINE_INTERACT:
+            log_debug("IPC_REQ_SPINE_INTERACT");
+            break;
+        case IPC_REQ_SPINE_STATUS:
+            log_debug("IPC_REQ_SPINE_STATUS");
             break;
         default:
             log_debug("IPC_REQ_UNKNOWN (%d)", type);

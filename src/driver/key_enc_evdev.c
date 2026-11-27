@@ -13,6 +13,7 @@
 #include "utils/log.h"
 #include "driver/key_enc_evdev.h"
 #include "driver/input_gestures.h"
+#include "overlay/spine.h"
 #include "ui_screens/screen_manager.h"
 #include "ui_screens/screens/screen_confirm.h"
 #include "ui_screens/screens/screen_oplist.h"
@@ -228,7 +229,13 @@ static void action(input_backend_t *b, input_action_t a)
         case INPUT_POWER_SHUTDOWN: screens_power_long(); break;
         case INPUT_POWER_CANCEL: screen_confirm_shutdown_cancel(); break;
         case INPUT_TOUCH_DOWN_CONFIRM: screen_confirm_shutdown_proceed(); break;
-        case INPUT_TOUCH_TAP: pulse(b, LV_KEY_ENTER); break;
+        case INPUT_TOUCH_TAP:
+            if (screens_current() == SCREEN_SPINNER) {
+                if (!b->muted && !b->shutdown) overlay_spine_interact();
+            } else {
+                pulse(b, LV_KEY_ENTER);
+            }
+            break;
         case INPUT_TOUCH_HOLD:
             if (screens_current() == SCREEN_SPINNER) break;
             if (screens_current() != SCREEN_OPLIST || !screen_oplist_touch_longpress())

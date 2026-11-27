@@ -8,6 +8,8 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <math.h>
+#include <limits.h>
 #include "utils/log.h"
 #include "utils/misc.h"
 #include "utils/respath.h"
@@ -314,6 +316,92 @@ void prts_operator_entry_free(prts_operator_entry_t* operator) {
     overlay_opinfo_free_elements(&operator->opinfo_params);
 }
 
+#if EPASS_ENABLE_SPINE && OVERLAY_USE_C8
+static bool spine_option_string(cJSON *options, const char *key, char *out, size_t capacity,
+                                const char *fallback)
+{
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(options, key);
+    if (item && (!cJSON_IsString(item) || strlen(item->valuestring) >= capacity)) return false;
+    safe_strcpy(out, capacity, item ? item->valuestring : fallback);
+    return true;
+}
+
+static bool spine_option_number(cJSON *options, const char *key, double fallback,
+                                double minimum, double maximum, bool integer, double *out)
+{
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(options, key);
+    if (!item) {
+        *out = fallback;
+        return true;
+    }
+    if (!cJSON_IsNumber(item) || !isfinite(item->valuedouble) || item->valuedouble < minimum ||
+        item->valuedouble > maximum || (integer && floor(item->valuedouble) != item->valuedouble)) return false;
+    *out = item->valuedouble;
+    return true;
+}
+
+static int parse_spine_options(prts_t *prts, const char *path, cJSON *options, olopinfo_params_t *p)
+{
+    const char *error = "spine options 必须为对象";
+    if (!cJSON_IsObject(options)) goto invalid;
+    const char *asset = json_get_string(options, "asset");
+    error = "spine asset 缺失、非字符串或路径过长";
+    if (!asset || !asset[0] || strlen(path) + strlen(asset) + 2 > sizeof(p->spine_path)) goto invalid;
+
+    cJSON *behavior = cJSON_GetObjectItemCaseSensitive(options, "behavior");
+    error = "spine behavior 仅支持字符串 arknights";
+    if (behavior && (!cJSON_IsString(behavior) || strcmp(behavior->valuestring, "arknights"))) goto invalid;
+    p->spine_behavior = behavior != NULL;
+    const char *behavior_options[] = { "start_animation", "interact_animation", "special_animation",
+                                      "special_cooldown", "special_probability" };
+    error = "Spine 动作调度参数需要 behavior=arknights";
+    if (!p->spine_behavior) {
+        for (size_t i = 0; i < sizeof(behavior_options) / sizeof(behavior_options[0]); ++i)
+            if (cJSON_GetObjectItemCaseSensitive(options, behavior_options[i])) goto invalid;
+    }
+    error = "Spine 动画名必须为小于128字节的字符串，arknights 的 animation 不可为空";
+    if (!spine_option_string(options, "animation", p->spine_animation, sizeof(p->spine_animation),
+                             p->spine_behavior ? "Idle" : "") ||
+        (p->spine_behavior && !p->spine_animation[0]) ||
+        !spine_option_string(options, "start_animation", p->spine_start_animation,
+                             sizeof(p->spine_start_animation), p->spine_behavior ? "Start" : "") ||
+        !spine_option_string(options, "interact_animation", p->spine_interact_animation,
+                             sizeof(p->spine_interact_animation), p->spine_behavior ? "Interact" : "") ||
+        !spine_option_string(options, "special_animation", p->spine_special_animation,
+                             sizeof(p->spine_special_animation), p->spine_behavior ? "Special" : "")) goto invalid;
+
+    cJSON *loop = cJSON_GetObjectItemCaseSensitive(options, "loop");
+    error = "spine loop 必须为布尔值";
+    if (loop && !cJSON_IsBool(loop)) goto invalid;
+    p->spine_loop = !loop || cJSON_IsTrue(loop);
+
+    double speed, scale, x, y, appear, duration, cooldown, probability;
+    error = "spine 数值参数类型或范围非法";
+    if (!spine_option_number(options, "speed", 1, 0, 10, false, &speed) || speed <= 0 ||
+        !spine_option_number(options, "scale", 1, 0, 10, false, &scale) || scale <= 0 ||
+        !spine_option_number(options, "x", 0, -8192, 8192, true, &x) ||
+        !spine_option_number(options, "y", 0, -8192, 8192, true, &y) ||
+        !spine_option_number(options, "appear_time", 1, INT_MIN, INT_MAX, true, &appear) ||
+        !spine_option_number(options, "duration", 1000000, INT_MIN, INT_MAX, true, &duration) ||
+        !spine_option_number(options, "special_cooldown", 30, 0, 3600, false, &cooldown) ||
+        !spine_option_number(options, "special_probability", 0.25, 0, 1, false, &probability)) goto invalid;
+    p->type = OPINFO_TYPE_SPINE;
+    p->spine_speed = (float)speed;
+    p->spine_scale = (float)scale;
+    p->spine_x = (int)x;
+    p->spine_y = (int)y;
+    p->appear_time = appear < 1 ? 1 : (int)appear;
+    p->duration = (int)duration;
+    p->spine_special_cooldown = (float)cooldown;
+    p->spine_special_probability = (float)probability;
+    join_path(p->spine_path, sizeof(p->spine_path), path, asset);
+    return 0;
+invalid:
+    parse_log_file(prts->parse_log_f, (char *)path, (char *)error, PARSE_LOG_ERROR);
+    return -1;
+}
+#endif
+
 static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,char * path,prts_source_t source,int index);
 
 int prts_operator_try_load(prts_t *prts,prts_operator_entry_t* operator,char * path,prts_source_t source,int index){
@@ -546,6 +634,15 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
             safe_strcpy(operator->opinfo_params.top_right_bar_text, sizeof(operator->opinfo_params.top_right_bar_text),
                         (trbt && trbt[0]) ? trbt : "");
 
+        } else if (strcmp(ov_type, "spine") == 0) {
+#if EPASS_ENABLE_SPINE && OVERLAY_USE_C8
+            if (parse_spine_options(prts, path, opt, &operator->opinfo_params) != 0) {
+                cJSON_Delete(json); return -1;
+            }
+#else
+            parse_log_file(prts->parse_log_f, path, "此构建未开启 Spine C8", PARSE_LOG_ERROR);
+            cJSON_Delete(json); return -1;
+#endif
         } else if (strcmp(ov_type, "custom") == 0) {
             operator->opinfo_params.type = OPINFO_TYPE_CUSTOM;
             if (!opt || !cJSON_IsObject(opt)) {
@@ -724,4 +821,3 @@ void prts_operator_log_entry(prts_operator_entry_t* operator){
     log_trace("transition_loop.image_path: %s", operator->transition_loop.image_path);
 }
 #endif // APP_RELEASE
-

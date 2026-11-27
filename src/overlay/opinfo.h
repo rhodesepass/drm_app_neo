@@ -11,6 +11,7 @@ typedef enum {
     OPINFO_TYPE_ARKNIGHTS,
     OPINFO_TYPE_CUSTOM,
     OPINFO_TYPE_NONE,
+    OPINFO_TYPE_SPINE,
 } opinfo_type_t;
 
 // ============================================================================
@@ -107,6 +108,17 @@ typedef struct {
 
 typedef struct {
     opinfo_type_t type;
+
+    char spine_path[256];
+    char spine_animation[128];
+    float spine_scale, spine_speed;
+    int spine_x, spine_y;
+    bool spine_loop;
+    bool spine_behavior;
+    char spine_start_animation[128];
+    char spine_interact_animation[128];
+    char spine_special_animation[128];
+    float spine_special_cooldown, spine_special_probability;
 
     // 通用参数
     int appear_time;

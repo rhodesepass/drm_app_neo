@@ -1,15 +1,21 @@
+# 构建产物（build、build_pc、build_dev*、build-win 等）
 backup/
-build/
-build_dev*/
-build-pc/
-build-win/
+build*/
 dist/
 
-.cache
+# 本地/IDE 缓存
+.cache/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 本地配置与私货
 appconfig.json
 001-dev-doc/
+bridge_mcp.py
 
 # 全量字体是几十 M 大二进制，只在本地留作子集化的输入 (见 tools/font_generate)。
 # font/ 根下的裁剪产物 (几 M) 随仓库提交，供 CMake 拷进 res/fonts。
 font/original/
-bridge_mcp.py
