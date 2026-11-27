@@ -282,6 +282,8 @@
 // H.265 单帧压得更满(IRAP 大帧常超 512K)，单独给到 1M。
 #define VDEC_OUTPUT_BUF_SIZE (512 * 1024)
 #define VDEC_OUTPUT_BUF_SIZE_H265 (1024 * 1024)
+// 64 MiB D1s 还需容纳 HEVC 辅助缓冲、UI 和 Spine 加载峰值，不能把 CMA 全留给预解码。
+#define VDEC_CAPTURE_NV12_BUDGET_SPINE_D1S (16 * 1024 * 1024)
 #define VDEC_OUTPUT_BUF_COUNT 2
 // B 帧重排深度下限（素材 has_b_frames=2）
 #define VDEC_REORDER_DEPTH 2

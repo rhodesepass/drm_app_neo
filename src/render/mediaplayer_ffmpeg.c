@@ -287,6 +287,7 @@ int mediaplayer_init(mediaplayer_t *mp, drm_warpper_t *drm_warpper)
     }
     pthread_rwlock_init(&mp->thread.rwlock, NULL);
     atomic_store(&mp->running, 0);
+    atomic_init(&mp->capture_nv12_budget, 0);
     mp->drm_warpper = drm_warpper;
 
     log_info("==> mp (ffmpeg backend) Initalized!");
@@ -329,6 +330,12 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     mp->thread.state = 0;
     mp->thread.requested_stop = 0;
     pthread_rwlock_unlock(&mp->thread.rwlock);
+
+    const char *disable = getenv("EPASS_VIDEO_DISABLE");
+    if (disable && strcmp(disable, "1") == 0) {
+        log_info("video disabled by EPASS_VIDEO_DISABLE=1: %s", mp->input_path);
+        return 0;
+    }
 
     if (avformat_open_input(&p->fmt, mp->input_path, NULL, NULL) < 0) {
         log_error("avformat_open_input err: %s", mp->input_path);

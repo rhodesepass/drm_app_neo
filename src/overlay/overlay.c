@@ -77,15 +77,14 @@ void* overlay_worker_thread(void* arg){
 
         worker->pending = 0;
         worker->in_progress = 1;
-        // 这里不是原子性的，如果在耗时操作的时候还是发生了跳帧
-        // 我们只能扣掉在这次func里处理过的跳帧，剩下的交给下一次处理。
+        // 在锁内领取旧计数，绘制期间新增的跳帧留给下一次，避免与 timer 写入竞争。
         int processed_skipped_frame = worker->skipped_frames;
+        worker->skipped_frames = 0;
 
         pthread_mutex_unlock(&worker->mutex);
 
         // 不要持锁干耗时操作，否则堵塞prts_timer
         worker->func(worker->userdata,processed_skipped_frame);
-        worker->skipped_frames -= processed_skipped_frame;
 
         pthread_mutex_lock(&worker->mutex);
         worker->in_progress = 0;
@@ -108,6 +107,24 @@ void overlay_worker_schedule(overlay_t* overlay,void (*func)(void *userdata,int 
     }
     else{
         log_debug("overlay worker can't keep up... dropping task");
+        worker->skipped_frames++;
+    }
+    pthread_mutex_unlock(&worker->mutex);
+}
+
+void overlay_worker_schedule_latest(overlay_t* overlay,void (*func)(void *userdata,int skipped_frames),void* userdata){
+    overlay_worker_t* worker=&overlay->worker;
+    pthread_mutex_lock(&worker->mutex);
+    if(!worker->in_progress){
+        worker->pending=1;
+        worker->func=func;
+        worker->userdata=userdata;
+        pthread_cond_signal(&worker->cond);
+    } else if(worker->func==func && worker->userdata==userdata){
+        // 只保留同一动画的一次最新更新，不改动正在执行的函数和参数。
+        if(worker->pending) worker->skipped_frames++;
+        worker->pending=1;
+    } else {
         worker->skipped_frames++;
     }
     pthread_mutex_unlock(&worker->mutex);

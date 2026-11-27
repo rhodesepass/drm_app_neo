@@ -269,6 +269,8 @@ int main(int argc, char *argv[]){
 
     /* cleanup */
     log_info("==> Shutting down EPass DRM APP!");
+    // overlay 的清理依赖定时器投递 worker，必须在销毁 timer 前完成。
+    overlay_abort(&g_overlay);
     prts_timer_destroy(&g_prts_timer);
     apps_destroy(&g_apps);
     lvgl_drm_warp_destroy(&g_lvgl_drm_warp);

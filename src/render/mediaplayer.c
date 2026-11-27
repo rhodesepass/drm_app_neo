@@ -28,6 +28,7 @@
 #include "utils/spsc_queue.h"
 
 #include <srgnvdec/vdec.h>
+#include "render/video_memory_budget.h"
 #include <srgnvdec/stream.h>
 #include <srgnvdec/playback.h>
 /*
@@ -531,6 +532,7 @@ int mediaplayer_init(mediaplayer_t *mp, drm_warpper_t *drm_warpper)
     }
     pthread_rwlock_init(&mp->thread.rwlock, NULL);
     atomic_store(&mp->running, 0);
+    atomic_init(&mp->capture_nv12_budget, 0);
     mp->drm_warpper = drm_warpper;
 
     log_info("==> mp Initalized!");
@@ -609,6 +611,12 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     mp->thread.requested_stop = 0;
     pthread_rwlock_unlock(&mp->thread.rwlock);
 
+    const char *disable = getenv("EPASS_VIDEO_DISABLE");
+    if (disable && strcmp(disable, "1") == 0) {
+        log_info("video disabled by EPASS_VIDEO_DISABLE=1: %s", mp->input_path);
+        return 0;
+    }
+
     if (srgnvdec_stream_open(&p->stream, mp->input_path, &info) < 0) {
         log_error("stream open err: %s", mp->input_path);
         return -1;
@@ -636,6 +644,8 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     cap_floor = info->capture_floor;
     out_size = info->codec == SRGNVDEC_STREAM_CODEC_H265 ?
                VDEC_OUTPUT_BUF_SIZE_H265 : VDEC_OUTPUT_BUF_SIZE;
+    if (info->codec == SRGNVDEC_STREAM_CODEC_H265)
+        out_size=video_hevc_output_size(info->max_au_size,out_size);
 
     /* 目前 app 只有倒装补偿一种变换;attach 时由库校验布局可行性 */
     memset(&p->tform, 0, sizeof(p->tform));
@@ -667,6 +677,24 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
             p->smooth_bufs = 0;
         else if (cap_count + p->smooth_bufs + 1 > VDEC_PP_MAX_FRAMES)
             p->smooth_bufs = VDEC_PP_MAX_FRAMES - cap_count - 1;
+#if !EPASS_PLATFORM_F1C
+        unsigned int capture_budget=atomic_load(&mp->capture_nv12_budget);
+        if (capture_budget) {
+            unsigned int limit=0, old_base=cap_count, old_smooth=p->smooth_bufs;
+            // H.264 的库 floor 是通用下限，不代表该码流的参考集；保留原先选定的 base。
+            unsigned int minimum=info->codec==SRGNVDEC_STREAM_CODEC_H264 ? cap_count : cap_floor;
+            if (video_limit_nv12_capture(info->coded_width,info->coded_height,minimum,
+                    capture_budget,&cap_count,&p->smooth_bufs,&limit)<0) {
+                log_error("DPB floor %u cannot fit the Spine %u MiB NV12 pool (%ux%u)",
+                          minimum,capture_budget/(1024*1024),
+                          info->coded_width,info->coded_height);
+                goto error;
+            }
+            if (old_base!=cap_count || old_smooth!=p->smooth_bufs)
+                log_warn("Spine video memory budget: base %u->%u smooth %u->%u cap_limit=%u floor=%u",
+                         old_base,cap_count,old_smooth,p->smooth_bufs,limit,cap_floor);
+        }
+#endif
         cap_count += p->smooth_bufs + (p->smooth_bufs != 0);
     }
 
@@ -736,13 +764,13 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     }
 
     log_info("vdec: codec=%s coded=%ux%u display=%dx%d max_ref=%u"
-             " cap_bufs=%u(smooth %u) pp=%d out_bufs=%u dur=%uus",
+             " cap_bufs=%u(smooth %u) pp=%d out_bufs=%u output_size=%u dur=%uus",
              p->info.codec == SRGNVDEC_STREAM_CODEC_H264 ? "h264" : "h265",
              mp->frame_width, mp->frame_height,
              mp->display_width, mp->display_height,
              p->info.max_ref_frames, cap_count, p->smooth_bufs,
              (int)srgnvdec_stream_pp_enabled(p->stream),
-             srgnvdec_stream_output_count(p->stream), mp->frame_duration_us);
+             srgnvdec_stream_output_count(p->stream),out_size,mp->frame_duration_us);
 
     atomic_store(&mp->running, 1);
 

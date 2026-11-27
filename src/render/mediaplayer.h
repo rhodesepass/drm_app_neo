@@ -38,6 +38,7 @@ typedef struct {
     char                 input_path[256];
     char                 video_path[256];
     atomic_int           running;
+    atomic_uint          capture_nv12_budget;
     uint32_t             frame_duration_us;
 
     /* 未从 free_queue 回流的帧 item 数；stop 时据此等待离屏 */

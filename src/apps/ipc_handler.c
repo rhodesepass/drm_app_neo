@@ -3,6 +3,7 @@
 #include "apps/apps_types.h"
 #include "ui_enums.h"
 #include <overlay/overlay.h>
+#include <overlay/spine.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -571,6 +572,27 @@ inline static int handle_app_exit(ipc_req_t *req, ipc_resp_t *resp){
     return calculate_ipc_resp_size_by_req(req->type);
 }
 
+static int handle_spine_status(ipc_resp_t *resp)
+{
+    overlay_spine_status_t status;
+    overlay_spine_status(&status);
+    ipc_resp_spine_status_data_t *out = &resp->spine_status;
+    memset(out, 0, sizeof(*out));
+    out->active = status.active;
+    out->interactive = status.interactive;
+    out->pending = status.pending;
+    memcpy(out->animation, status.animation, sizeof(out->animation));
+    out->animation[sizeof(out->animation) - 1] = '\0';
+    out->time = status.time;
+    out->duration = status.duration;
+    out->transitions_low = (uint32_t)status.transitions;
+    out->transitions_high = (uint32_t)(status.transitions >> 32);
+    out->interactions_low = (uint32_t)status.interactions;
+    out->interactions_high = (uint32_t)(status.interactions >> 32);
+    resp->type = IPC_RESP_OK;
+    return calculate_ipc_resp_size_by_req(IPC_REQ_SPINE_STATUS);
+}
+
 int apps_ipc_handler(apps_t *apps, uint8_t* rxbuf, size_t rxlen,uint8_t* txbuf, size_t txcap){
     ipc_req_t *req = (ipc_req_t *)rxbuf;
     ipc_resp_t *resp = (ipc_resp_t *)txbuf;
@@ -623,6 +645,11 @@ int apps_ipc_handler(apps_t *apps, uint8_t* rxbuf, size_t rxlen,uint8_t* txbuf, 
             return handle_uix_session_poll(req, resp);
         case IPC_REQ_UIX_SESSION_CANCEL:
             return handle_uix_session_cancel(req, resp);
+        case IPC_REQ_SPINE_INTERACT:
+            resp->type = overlay_spine_interact() ? IPC_RESP_OK : IPC_RESP_ERROR_STATE_CONFLICT;
+            return sizeof(ipc_resp_type_t);
+        case IPC_REQ_SPINE_STATUS:
+            return handle_spine_status(resp);
         default:
             log_error("apps_ipc_handler: unknown request type: %d", req->type);
             resp->type = IPC_RESP_ERROR_UNKNOWN;

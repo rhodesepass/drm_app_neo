@@ -1,6 +1,7 @@
 #include "prts/prts.h"
 #include <dirent.h>
 #include <overlay/opinfo.h>
+#include <overlay/spine.h>
 #include <overlay/overlay.h>
 #include <overlay/transitions.h>
 #include <prts/operators.h>
@@ -157,6 +158,9 @@ static void schedule_opinfo_timer_cb(void* userdata,bool is_last){
     // arknights 走专用实现；image / custom 在解析阶段翻译成元素列表走引擎
     if(target_operator->opinfo_params.type == OPINFO_TYPE_ARKNIGHTS){
         overlay_opinfo_show_arknights(prts->overlay, &target_operator->opinfo_params);
+    }
+    else if(target_operator->opinfo_params.type == OPINFO_TYPE_SPINE){
+        overlay_spine_show(prts->overlay, &target_operator->opinfo_params);
     }
     else if(target_operator->opinfo_params.type != OPINFO_TYPE_NONE){
         overlay_opinfo_show_elements(prts->overlay, &target_operator->opinfo_params);
@@ -377,7 +381,9 @@ static void switch_operator_secound_stage(void* userdata,bool is_last){
         return;
     }
     prts_operator_entry_t* target_operator = &prts->operators[target_index];
-
+    atomic_store(&g_mediaplayer.capture_nv12_budget,
+                 target_operator->opinfo_params.type==OPINFO_TYPE_SPINE ?
+                 VDEC_CAPTURE_NV12_BUDGET_SPINE_D1S : 0);
 
     // 第一步。 存在intro video，且闭锁入场动画软压板没投
     // 则做全量 transition_in -> intro video -> transition_loop -> loop video

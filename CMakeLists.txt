@@ -62,6 +62,26 @@ else()
 endif()
 message(STATUS "EPASS_PLATFORM=${EPASS_PLATFORM}")
 
+set(_spine_default OFF)
+if(TARGET_PC OR EPASS_PLATFORM STREQUAL "d1s")
+  set(_spine_default ON)
+endif()
+option(EPASS_ENABLE_SPINE "Enable Spine 3.8 C8 overlays" ${_spine_default})
+if(EPASS_ENABLE_SPINE)
+  include(cmake/Spine.cmake)
+endif()
+function(epass_link_spine name)
+  target_compile_definitions(${name} PRIVATE EPASS_ENABLE_SPINE=$<BOOL:${EPASS_ENABLE_SPINE}>)
+  if(EPASS_ENABLE_SPINE)
+    target_link_libraries(${name} epass_spine)
+    add_custom_command(TARGET ${name} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:${name}>/res/licenses
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${spine38_SOURCE_DIR}/LICENSE
+        $<TARGET_FILE_DIR:${name}>/res/licenses/spine-runtime.txt
+      VERBATIM)
+  endif()
+endfunction()
+
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
   set(APP_RELEASE ON CACHE BOOL "Build type" FORCE)
@@ -190,6 +210,7 @@ set(EPASS_SOURCES
   src/render/lvgl_drm_warp.c
   src/render/fbdraw.c
   src/render/c8pal.c
+  src/render/video_memory_budget.c
 
   src/ui/font_registry.c
   src/ui/ui_theme.c
@@ -221,6 +242,7 @@ set(EPASS_SOURCES
   src/overlay/overlay.c
   src/overlay/transitions.c
   src/overlay/opinfo.c
+  src/overlay/spine.c
 
   src/utils/spsc_queue.c
   src/utils/log.c
@@ -264,6 +286,7 @@ function(add_epass_target name screen_define)
     src/driver/input_gestures.c
     src/render/mediaplayer.c
   )
+  epass_link_spine(${name})
   target_include_directories(${name} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/lvgl
@@ -355,6 +378,7 @@ if(TARGET_PC)
       src/driver/input_gestures.c
       src/render/mediaplayer_ffmpeg.c
     )
+    epass_link_spine(${name})
     # 平台相关：Windows 换 win32 定时器后端并剔除 IPC(unix socket)；Linux PC 同设备
     if(WIN32)
       target_sources(${name} PRIVATE src/utils/timer_backend_win32.c)
