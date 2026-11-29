@@ -470,6 +470,16 @@ if(NOT CMAKE_CROSSCOMPILING)
   target_compile_options(test_fido_store PRIVATE
     -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   add_test(NAME fido_store COMMAND test_fido_store)
+  add_executable(test_maintain
+    tests/test_maintain.c
+    src/system/boot_source.c
+    src/system/factory_reset.c
+    src/system/sd_format.c)
+  target_include_directories(test_maintain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(test_maintain PRIVATE EPASS_PLATFORM_F1C=0)
+  target_compile_options(test_maintain PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME maintain COMMAND test_maintain)
 endif()
 
 # ============================================================================
