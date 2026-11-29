@@ -531,6 +531,10 @@ void ui_backend_playback_hold(void)
 {
     if (s_prts) prts_hold_playback(s_prts);
 }
+void ui_backend_playback_resume(void)
+{
+    if (s_prts) prts_resume_playback(s_prts);
+}
 void ui_backend_oplist_move(int from, int to)
 {
     if (s_prts) prts_move_operator(s_prts, from, to);

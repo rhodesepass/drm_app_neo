@@ -21,7 +21,7 @@ typedef enum {
 } view_t;
 
 static struct {
-    lv_obj_t *title, *scroll, *body, *note, *counter;
+    lv_obj_t *panel, *title, *scroll, *body, *note, *counter;
     lv_obj_t *bar_track, *bar_fill;
     lv_obj_t *row[2], *name[2];
     sd_format_t format;
@@ -103,7 +103,12 @@ static void set_progress(unsigned percent)
 
 static void render(void)
 {
-    lv_obj_add_flag(ui.bar_track, LV_OBJ_FLAG_HIDDEN);
+    if (ui.panel) {
+        lv_opa_t opaque = ui.playback_held || ui.view == VIEW_PROGRESS;
+        lv_obj_set_style_bg_opa(ui.panel, opaque ? LV_OPA_COVER
+                                                 : (lv_opa_t)(ui_theme_is_dark() ? 235 : 245), 0);
+    }
+    if (ui.view != VIEW_PROGRESS) lv_obj_add_flag(ui.bar_track, LV_OBJ_FLAG_HIDDEN);
     set_text(ui.title, ui.heading);
     if (ui.view == VIEW_PROGRESS) {
         char text[384];
@@ -213,20 +218,25 @@ static void release_playback(void)
     ui.playback_held = false;
     ui_backend_oplist_refresh();
     ui_backend_reload_applist();
+    /* 先把重载请求放进队列，再放开 hotplug。同线程的 tick 要等本函数返回才跑。 */
+    ui_backend_playback_resume();
+    sd_format_release_hotplug();
 }
 
 static void confirm_proceed(void)
 {
     char error[256];
     if (ui.page == MAINTAIN_FORMAT) {
-        ui_backend_playback_hold();
         ui.playback_held = true;
+        ui.view = VIEW_PROGRESS;
+        render();
+        lv_refr_now(NULL);
+        ui_backend_playback_hold();
         if (sd_format_start(&ui.format) != 0) {
-            release_playback();
             show_text("无法格式化", sd_format_error(&ui.format));
+            render();
             return;
         }
-        ui.view = VIEW_PROGRESS;
         return;
     }
     if (ui.page == MAINTAIN_FACTORY) {
@@ -258,11 +268,20 @@ static void enter(lv_event_t *event)
     render();
 }
 
+static void leave(lv_event_t *event)
+{
+    if (lv_event_get_target(event) != lv_event_get_current_target(event)) return;
+    if (lv_event_get_code(event) != LV_EVENT_SCREEN_UNLOADED) return;
+    if (screen_maintain_busy()) return;
+    release_playback();
+}
+
 lv_obj_t *screen_maintain_create(void)
 {
     lv_obj_t *root = ui_screen_root_bare();
     lv_obj_set_style_bg_opa(root, LV_OPA_TRANSP, 0);
-    lv_obj_t *panel = hf_panel(root, 16, 90, 328, 460, ui_theme_is_dark() ? 235 : 245);
+    ui.panel = hf_panel(root, 16, 90, 328, 460, ui_theme_is_dark() ? 235 : 245);
+    lv_obj_t *panel = ui.panel;
     ui.title = hf_label_unclipped(panel, 16, 14, 296, UI_FONT_HEAD, "");
     ui.scroll = lv_obj_create(panel);
     lv_obj_remove_style_all(ui.scroll);
@@ -295,6 +314,7 @@ lv_obj_t *screen_maintain_create(void)
     ui.counter = hf_label_unclipped(panel, 222, 418, 84, UI_FONT_META, "");
     lv_obj_set_style_text_align(ui.counter, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_add_event_cb(root, enter, LV_EVENT_SCREEN_LOAD_START, NULL);
+    lv_obj_add_event_cb(root, leave, LV_EVENT_SCREEN_UNLOADED, NULL);
     return root;
 }
 
@@ -308,7 +328,6 @@ void screen_maintain_tick(void)
         if (before != sd_format_phase(&ui.format) || progress != sd_format_progress(&ui.format))
             render();
     }
-    if (sd_format_finished(&ui.format)) release_playback();
 }
 
 bool screen_maintain_key(uint32_t key)

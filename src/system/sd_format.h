@@ -73,6 +73,9 @@ sd_format_mode_t sd_format_mode(const sd_format_t *format);
 
 int sd_format_preflight(sd_format_t *format);
 int sd_format_start(sd_format_t *format);
+/* 格式化期间写了 /var/run/sd-formatting，sd-hotplug 看到就退出。
+ * 播放器自己重载完素材后再摘掉，否则分区重扫会提前挂载并通知重载。 */
+void sd_format_release_hotplug(void);
 void sd_format_poll(sd_format_t *format);
 bool sd_format_cancel(sd_format_t *format);
 sd_format_phase_t sd_format_phase(const sd_format_t *format);

@@ -20,6 +20,11 @@ extern mediaplayer_t g_mediaplayer;
 // UI 子模块 处理方法
 // =========================================
 inline static int handle_ui_warning(ipc_req_t *req, ipc_resp_t *resp){
+    /* 格式化重写分区表时 sd-hotplug 会误报「无法识别的存储卡」。 */
+    if (mediaplayer_playback_held(&g_mediaplayer)) {
+        resp->type = IPC_RESP_OK;
+        return calculate_ipc_resp_size_by_req(req->type);
+    }
     ui_warning_custom(
         req->ui_warning.title, 
         req->ui_warning.desc, 
@@ -155,6 +160,10 @@ inline static int handle_prts_reload_assets(apps_t *apps, ipc_req_t *req, ipc_re
         resp->type = IPC_RESP_ERROR_INVALID_REQUEST;
         return sizeof(ipc_resp_type_t);
     }
+    if (atomic_load(&apps->prts->reload_suppressed)) {
+        resp->type = IPC_RESP_OK;
+        return calculate_ipc_resp_size_by_req(req->type);
+    }
     ui_ipc_helper_req_t* helper_req = (ui_ipc_helper_req_t*)malloc(sizeof(ui_ipc_helper_req_t));
     if(helper_req == NULL){
         log_error("handle_prts_reload_assets: malloc failed");
@@ -172,7 +181,11 @@ inline static int handle_prts_reload_assets(apps_t *apps, ipc_req_t *req, ipc_re
 }
 
 inline static int handle_apps_reload_list(apps_t *apps, ipc_req_t *req, ipc_resp_t *resp){
-    (void)apps;
+    if (apps != NULL && apps->prts != NULL &&
+        atomic_load(&apps->prts->reload_suppressed)) {
+        resp->type = IPC_RESP_OK;
+        return calculate_ipc_resp_size_by_req(req->type);
+    }
     // 应用列表由 LVGL 线程读取,重扫也必须在该线程做。投递一个 helper 请求过去,
     // 由 ui_ipc_helper_timer_cb 在 LVGL 线程内 apps_reload + 重建应用列表屏。
     ui_ipc_helper_req_t* helper_req = (ui_ipc_helper_req_t*)malloc(sizeof(ui_ipc_helper_req_t));
