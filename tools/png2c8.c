@@ -3,7 +3,7 @@
 // 一次调用完成全部输出,保证调色板与索引图永远一致(不用解析自己生成的头):
 //   png2c8 <out_baked.h> <out_dir> in1.png in2.png ...
 // 对每张 inN.png 输出 <out_dir>/<name>_2x.c8(原样)与 <name>_1x.c8(2x2 取半),
-// 并生成 src/render/c8pal_baked.h(96 项:固定前缀 33 + 素材联合聚类 63)。
+// 并生成 src/render/c8pal_baked.h(96 项:固定前缀 33 + 素材色 63)。
 //
 // .c8 格式: magic "C8A\0" + u16le width + u16le height + uint8 索引位图
 // (索引是全局绝对索引,运行时零转换;0 = 全透明)
@@ -31,6 +31,7 @@
 #define BAKED_COUNT 96
 #define ASSETS_BASE 33
 #define ASSETS_COUNT 63
+#define RECT_GRAY 26u
 
 static uint32_t g_pal[BAKED_COUNT]; // 0xAARRGGBB
 
@@ -277,7 +278,9 @@ int main(int argc, char** argv)
 
     build_fixed_prefix();
 
-    // 1) 全部素材(全分辨率)联合采样 -> 聚 63 色
+    // 深灰拐角是大面积纯色，精确保留色值可避免误差扩散产生可见网纹。
+    g_pal[ASSETS_BASE] = 0xFF000000u | (RECT_GRAY * 0x010101u);
+
     img_t* full = malloc(sizeof(img_t) * nimg);
     size_t total_px = 0;
     for(int i = 0; i < nimg; i++){
@@ -299,6 +302,7 @@ int main(int argc, char** argv)
             if(gidx % stride) continue;
             const float* p = full[i].rgba + j * 4;
             if(p[3] < 8) continue;
+            if(p[0] == RECT_GRAY && p[1] == RECT_GRAY && p[2] == RECT_GRAY && p[3] == 255) continue;
             samples[count * 4 + 0] = (uint8_t)(p[0] + 0.5f);
             samples[count * 4 + 1] = (uint8_t)(p[1] + 0.5f);
             samples[count * 4 + 2] = (uint8_t)(p[2] + 0.5f);
@@ -306,11 +310,11 @@ int main(int argc, char** argv)
             count++;
         }
     }
-    uint32_t asset_pal[ASSETS_COUNT];
-    int nasset = median_cut(samples, count, ASSETS_COUNT, asset_pal);
-    for(int i = 0; i < ASSETS_COUNT; i++)
-        g_pal[ASSETS_BASE + i] = i < nasset ? asset_pal[i] : 0xFF808080;
-    printf("palette: %d asset colors (of %d slots)\n", nasset, ASSETS_COUNT);
+    uint32_t asset_pal[ASSETS_COUNT - 1];
+    int ncluster = count ? median_cut(samples, count, ASSETS_COUNT - 1, asset_pal) : 0;
+    for(int i = 0; i < ASSETS_COUNT - 1; i++)
+        g_pal[ASSETS_BASE + 1 + i] = i < ncluster ? asset_pal[i] : 0xFF808080;
+    printf("palette: %d asset colors (of %d slots)\n", ncluster + 1, ASSETS_COUNT);
 
     // 2) 逐素材出 _2x/_1x 索引图
     char name[128], path[512];
@@ -344,7 +348,7 @@ int main(int argc, char** argv)
     fprintf(f, "#pragma once\n");
     fprintf(f, "// 由 tools/png2c8 生成,勿手改;重生成: tools/gen_c8.sh\n");
     fprintf(f, "// 布局: 0 透明 | 1 黑 | 2 白 | 3..10 白 ramp | 11..18 黑 ramp |\n");
-    fprintf(f, "//       19..32 灰阶 | 33..95 素材联合聚类(%d 色)\n", nasset);
+    fprintf(f, "//       19..32 灰阶 | 33 拐角深灰 | 34..95 素材联合聚类(%d 色)\n", ncluster);
     fprintf(f, "// 源图:");
     for(int i = 0; i < nimg; i++)
         fprintf(f, " %s", basename_noext(argv[3 + i], name, sizeof(name)));

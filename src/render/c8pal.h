@@ -10,6 +10,7 @@
 // 线程:write_*/commit 只在 show/transition 入口线程调用;c8pal_index/color
 // 在 worker 绘制线程调用(lazy 填 LUT)。两者不重叠(commit 时 worker 未跑)。
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "driver/drm_warpper.h"
 
@@ -37,7 +38,7 @@ int c8pal_find_exact(uint32_t argb);
 void c8pal_write_range(int base, const uint32_t* colors, int n);
 
 // 上传整表 1024B 到硬件(sim: 软副本) + 清空反查 LUT
-void c8pal_commit(void);
+bool c8pal_commit(void);
 
 // 带磁盘缓存的量化:对 px(w*h, ARGB8888) 做 median-cut 聚 max_n 色 +
 // Floyd-Steinberg 抖动,**就地改写 px** 为量化后的展开像素(每像素都是
