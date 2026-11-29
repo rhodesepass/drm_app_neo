@@ -62,6 +62,13 @@ else()
 endif()
 message(STATUS "EPASS_PLATFORM=${EPASS_PLATFORM}")
 
+set(EPASS_UI_C8_CACHE_BITS 13 CACHE STRING "log2 of the number of ARGB color lookup cache slots")
+if(NOT EPASS_UI_C8_CACHE_BITS MATCHES "^(10|11|12|13|14|15|16)$")
+  message(FATAL_ERROR "EPASS_UI_C8_CACHE_BITS must be between 10 and 16")
+endif()
+set_property(SOURCE src/render/ui_palette.c APPEND PROPERTY
+  COMPILE_DEFINITIONS EPASS_UI_C8_CACHE_BITS=${EPASS_UI_C8_CACHE_BITS})
+
 set(_spine_default OFF)
 if(TARGET_PC OR EPASS_PLATFORM STREQUAL "d1s")
   set(_spine_default ON)
@@ -178,15 +185,14 @@ else()
     URL https://github.com/lvgl/lvgl/archive/refs/tags/v9.5.0.tar.gz
     SOURCE_DIR ${CMAKE_BINARY_DIR}/_lvgl/lvgl)
   FetchContent_MakeAvailable(lvgl)
+  include(cmake/LvglDraw.cmake)
+  epass_patch_lvgl_draw()
   # os_desktop.cmake 无条件把 src 下 .cpp (glTF/TFT_eSPI/LovyanGFX/vg_lite_tvg 桥接)
   # 塞进 lvgl 库, 摘掉以免那个假 CXX 去真编 C++。
   get_target_property(LVGL_SRCS lvgl SOURCES)
   list(FILTER LVGL_SRCS EXCLUDE REGEX "\\.cpp$")
   set_target_properties(lvgl PROPERTIES SOURCES "${LVGL_SRCS}")
   target_include_directories(lvgl PRIVATE ${FREETYPE_INCLUDE_DIRS})
-  # LVGL 自身把源码根导出为 include (-> <lvgl.h>); 再把源码根的父目录加进来,
-  # 让 <lvgl/lvgl.h> 这种带前缀的写法也能解析 (设备侧靠 buildroot 全局 -I/usr/include)。
-  target_include_directories(lvgl INTERFACE ${CMAKE_BINARY_DIR}/_lvgl)
 endif()
 
 # ============================================================================
@@ -210,6 +216,7 @@ set(EPASS_SOURCES
   src/render/lvgl_drm_warp.c
   src/render/fbdraw.c
   src/render/c8pal.c
+  src/render/ui_palette.c
   src/render/video_memory_budget.c
 
   src/ui/font_registry.c

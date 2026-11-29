@@ -101,11 +101,11 @@ void c8pal_write_range(int base, const uint32_t* colors, int n)
     memcpy(&s_shadow[base], colors, (size_t)n * sizeof(uint32_t));
 }
 
-void c8pal_commit(void)
+bool c8pal_commit(void)
 {
-    drm_warpper_set_palette(s_dw, s_shadow);
     memset(s_lut_op, 0xFF, sizeof(s_lut_op));
     memset(s_lut_tr, 0xFF, sizeof(s_lut_tr));
+    return drm_warpper_set_palette(s_dw, s_shadow) == 0;
 }
 
 void c8pal_init(drm_warpper_t* dw)

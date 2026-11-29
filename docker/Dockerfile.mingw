@@ -15,7 +15,7 @@ FROM archlinux:latest
 
 # 交叉工具链 + 构建工具
 RUN pacman -Sy --noconfirm --needed archlinux-keyring && \
-    pacman -S  --noconfirm --needed mingw-w64-gcc cmake make pkgconf && \
+    pacman -S  --noconfirm --needed mingw-w64-gcc cmake make pkgconf patch && \
     yes | pacman -Scc
 
 # 挂 MSYS2 mingw64 仓库（预编译 Windows 二进制，包内路径即 /mingw64/…）

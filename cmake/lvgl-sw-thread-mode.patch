@@ -1,0 +1,253 @@
+Subject: [PATCH] draw/sw: allow rendering on the dispatching thread
+
+Keep OS synchronization available while letting a process opt out of the
+software draw worker before lv_init(). The default still starts workers.
+The synchronous path reuses an existing active-task slot in both layouts.
+
+diff --git a/src/draw/sw/lv_draw_sw.c b/src/draw/sw/lv_draw_sw.c
+--- a/src/draw/sw/lv_draw_sw.c
++++ b/src/draw/sw/lv_draw_sw.c
+@@ -48,13 +48,14 @@
+  **********************/
+ #if LV_USE_OS
+     static void render_thread_cb(void * ptr);
++    static int32_t dispatch_threaded(lv_draw_unit_t * draw_unit, lv_layer_t * layer);
++    static int32_t lv_draw_sw_delete(lv_draw_unit_t * draw_unit);
+ #endif
+ 
+ static void execute_drawing(lv_draw_task_t * t);
+ 
+-static int32_t dispatch(lv_draw_unit_t * draw_unit, lv_layer_t * layer);
++static int32_t dispatch_sync(lv_draw_unit_t * draw_unit, lv_layer_t * layer);
+ static int32_t evaluate(lv_draw_unit_t * draw_unit, lv_draw_task_t * task);
+-static int32_t lv_draw_sw_delete(lv_draw_unit_t * draw_unit);
+ #if LV_USE_PARALLEL_DRAW_DEBUG
+     static void parallel_debug_draw(lv_draw_task_t * t, uint32_t idx);
+ #endif
+@@ -63,6 +64,9 @@
+  *  STATIC VARIABLES
+  **********************/
+ #define _draw_info LV_GLOBAL_DEFAULT()->draw_info
++#if LV_USE_OS
++    static bool use_draw_threads = true;
++#endif
+ 
+ /**********************
+  *      MACROS
+@@ -72,6 +76,15 @@
+  *   GLOBAL FUNCTIONS
+  **********************/
+ 
++void lv_draw_sw_set_threaded(bool enable)
++{
++#if LV_USE_OS
++    use_draw_threads = enable;
++#else
++    LV_UNUSED(enable);
++#endif
++}
++
+ void lv_draw_sw_init(void)
+ {
+ 
+@@ -80,9 +93,8 @@
+ #endif
+ 
+     lv_draw_sw_unit_t * draw_sw_unit = lv_draw_create_unit(sizeof(lv_draw_sw_unit_t));
+-    draw_sw_unit->base_unit.dispatch_cb = dispatch;
++    draw_sw_unit->base_unit.dispatch_cb = dispatch_sync;
+     draw_sw_unit->base_unit.evaluate_cb = evaluate;
+-    draw_sw_unit->base_unit.delete_cb = LV_USE_OS ? lv_draw_sw_delete : NULL;
+ #if LV_USE_DRAW_ARM2D_SYNC
+     draw_sw_unit->base_unit.name = "SW_ARM2D";
+ #else
+@@ -90,47 +102,50 @@
+ #endif
+ 
+ #if LV_USE_OS
++    if(use_draw_threads) {
++        draw_sw_unit->base_unit.dispatch_cb = dispatch_threaded;
++        draw_sw_unit->base_unit.delete_cb = lv_draw_sw_delete;
++        for(uint32_t i = 0; i < LV_DRAW_SW_DRAW_UNIT_CNT; i++) {
++            lv_draw_sw_thread_dsc_t * thread_dsc = &draw_sw_unit->thread_dscs[i];
++            thread_dsc->idx = i;
++            thread_dsc->draw_unit = (void *) draw_sw_unit;
++            lv_thread_init(&thread_dsc->thread, "swdraw", LV_DRAW_THREAD_PRIO, render_thread_cb,
++                           LV_DRAW_THREAD_STACK_SIZE, thread_dsc);
++        }
++    }
++#endif
++
++#if LV_USE_VECTOR_GRAPHIC && LV_USE_THORVG
++    if(LV_DRAW_SW_DRAW_UNIT_CNT > 1) {
++        tvg_engine_init(TVG_ENGINE_SW, LV_DRAW_SW_DRAW_UNIT_CNT);
++    }
++    else {
++        tvg_engine_init(TVG_ENGINE_SW, 0);
++    }
++#endif
++
++    lv_ll_init(&LV_GLOBAL_DEFAULT()->draw_sw_blend_handler_ll, sizeof(lv_draw_sw_custom_blend_handler_t));
++}
++
++void lv_draw_sw_deinit(void)
++{
++#if LV_USE_VECTOR_GRAPHIC && LV_USE_THORVG
++    tvg_engine_term(TVG_ENGINE_SW);
++#endif
++
++#if LV_DRAW_SW_COMPLEX == 1
++    lv_draw_sw_mask_deinit();
++#endif
++}
++
++#if LV_USE_OS
++static int32_t lv_draw_sw_delete(lv_draw_unit_t * draw_unit)
++{
++    lv_draw_sw_unit_t * draw_sw_unit = (lv_draw_sw_unit_t *) draw_unit;
++
+     uint32_t i;
+     for(i = 0; i < LV_DRAW_SW_DRAW_UNIT_CNT; i++) {
+         lv_draw_sw_thread_dsc_t * thread_dsc = &draw_sw_unit->thread_dscs[i];
+-        thread_dsc->idx = i;
+-        thread_dsc->draw_unit = (void *) draw_sw_unit;
+-        lv_thread_init(&thread_dsc->thread, "swdraw", LV_DRAW_THREAD_PRIO, render_thread_cb,
+-                       LV_DRAW_THREAD_STACK_SIZE, thread_dsc);
+-    }
+-#endif
+-
+-#if LV_USE_VECTOR_GRAPHIC && LV_USE_THORVG
+-    if(LV_DRAW_SW_DRAW_UNIT_CNT > 1) {
+-        tvg_engine_init(TVG_ENGINE_SW, LV_DRAW_SW_DRAW_UNIT_CNT);
+-    }
+-    else {
+-        tvg_engine_init(TVG_ENGINE_SW, 0);
+-    }
+-#endif
+-
+-    lv_ll_init(&LV_GLOBAL_DEFAULT()->draw_sw_blend_handler_ll, sizeof(lv_draw_sw_custom_blend_handler_t));
+-}
+-
+-void lv_draw_sw_deinit(void)
+-{
+-#if LV_USE_VECTOR_GRAPHIC && LV_USE_THORVG
+-    tvg_engine_term(TVG_ENGINE_SW);
+-#endif
+-
+-#if LV_DRAW_SW_COMPLEX == 1
+-    lv_draw_sw_mask_deinit();
+-#endif
+-}
+-
+-static int32_t lv_draw_sw_delete(lv_draw_unit_t * draw_unit)
+-{
+-#if LV_USE_OS
+-    lv_draw_sw_unit_t * draw_sw_unit = (lv_draw_sw_unit_t *) draw_unit;
+-
+-    uint32_t i;
+-    for(i = 0; i < LV_DRAW_SW_DRAW_UNIT_CNT; i++) {
+-        lv_draw_sw_thread_dsc_t * thread_dsc = &draw_sw_unit->thread_dscs[i];
+ 
+         LV_LOG_INFO("cancel software rendering thread");
+         thread_dsc->exit_status = true;
+@@ -142,11 +157,8 @@
+     }
+ 
+     return 0;
+-#else
+-    LV_UNUSED(draw_unit);
+-    return 0;
+-#endif
+-}
++}
++#endif
+ 
+ bool lv_draw_sw_register_blend_handler(lv_draw_sw_custom_blend_handler_t * handler)
+ {
+@@ -247,12 +259,12 @@
+     return 0;
+ }
+ 
+-static int32_t dispatch(lv_draw_unit_t * draw_unit, lv_layer_t * layer)
++#if LV_USE_OS
++static int32_t dispatch_threaded(lv_draw_unit_t * draw_unit, lv_layer_t * layer)
+ {
+     LV_PROFILER_DRAW_BEGIN;
+     lv_draw_sw_unit_t * draw_sw_unit = (lv_draw_sw_unit_t *) draw_unit;
+ 
+-#if LV_USE_OS
+     uint32_t i;
+     uint32_t taken_cnt = 0;
+     /* All idle (couldn't take any tasks): return LV_DRAW_UNIT_IDLE;
+@@ -306,9 +318,20 @@
+     if(all_idle) return LV_DRAW_UNIT_IDLE;  /*Couldn't start rendering*/
+     else return taken_cnt;
+ 
++}
++#endif
++
++static int32_t dispatch_sync(lv_draw_unit_t * draw_unit, lv_layer_t * layer)
++{
++    LV_PROFILER_DRAW_BEGIN;
++    lv_draw_sw_unit_t * draw_sw_unit = (lv_draw_sw_unit_t *) draw_unit;
++#if LV_USE_OS
++    lv_draw_task_t ** active = &draw_sw_unit->thread_dscs[0].task_act;
+ #else
++    lv_draw_task_t ** active = &draw_sw_unit->task_act;
++#endif
+     /*Return immediately if it's busy with draw task*/
+-    if(draw_sw_unit->task_act) {
++    if(*active) {
+         LV_PROFILER_DRAW_END;
+         return 0;
+     }
+@@ -327,19 +350,20 @@
+     }
+ 
+     t->state = LV_DRAW_TASK_STATE_IN_PROGRESS;
+-    draw_sw_unit->task_act = t;
++    *active = t;
+ 
+     execute_drawing(t);
+-    draw_sw_unit->task_act->state = LV_DRAW_TASK_STATE_FINISHED;
+-    draw_sw_unit->task_act = NULL;
++#if LV_USE_OS && LV_USE_PARALLEL_DRAW_DEBUG
++    parallel_debug_draw(t, 0);
++#endif
++    t->state = LV_DRAW_TASK_STATE_FINISHED;
++    *active = NULL;
+ 
+     /*The draw unit is free now. Request a new dispatching as it can get a new task*/
+     lv_draw_dispatch_request();
+ 
+     LV_PROFILER_DRAW_END;
+     return 1;
+-#endif
+-
+ }
+ 
+ #if LV_USE_OS
+diff --git a/src/draw/sw/lv_draw_sw.h b/src/draw/sw/lv_draw_sw.h
+--- a/src/draw/sw/lv_draw_sw.h
++++ b/src/draw/sw/lv_draw_sw.h
+@@ -34,6 +34,7 @@
+ /*********************
+  *      DEFINES
+  *********************/
++#define LV_DRAW_SW_HAS_SET_THREADED 1
+ 
+ /**********************
+  * GLOBAL PROTOTYPES
+@@ -44,6 +45,12 @@
+  * It creates as many SW renderers as defined in LV_DRAW_SW_DRAW_UNIT_CNT
+  */
+ void lv_draw_sw_init(void);
++
++/**
++ * Choose whether the next SW renderer starts draw threads when OS support is enabled.
++ * Call before lv_init(). The default is true.
++ */
++void lv_draw_sw_set_threaded(bool enable);
+ 
+ /**
+  * Deinitialize the SW renderers
