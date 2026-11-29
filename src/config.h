@@ -36,14 +36,14 @@
 #define APP_VERSION_STRING (APP_VERSION "_" EPASS_GIT_VERSION)
 
 // ========== Settings Configuration ==========
-#define SETTINGS_FILE_PATH "/root/epass_cfg.bin"
+#define SETTINGS_FILE_PATH "/root/.epass/epass_cfg.bin"
 #define SETTINGS_MAGIC 0x45504153434F4E46
 #define SETTINGS_VERSION 4
 #define SETTINGS_BRIGHTNESS_PATH "/sys/class/backlight/backlight/brightness"
 
 // 文件管理器上次浏览目录 (lv_fs 带盘符路径, 如 "A:/root/xxx/")。跨重启恢复。
 #define FILEMANAGER_ROOT_DIR "A:/root/"
-#define FILEMANAGER_LAST_DIR_FILE "/root/epass_fm_lastdir.txt"
+#define FILEMANAGER_LAST_DIR_FILE "/root/.epass/epass_fm_lastdir.txt"
 
 // ========== Storage Configuration ==========
 #define NAND_MOUNT_POINT "/"
@@ -58,8 +58,8 @@
 // ========== PRTS Configuration ==========
 #define PRTS_OPERATORS_MAX 256
 #define PRTS_TIMER_MAX 1024
-#define PRTS_OPERATOR_PARSE_LOG "/root/asset.log"
-#define PRTS_ORDER_FILE "/root/epass_oporder.txt"
+#define PRTS_OPERATOR_PARSE_LOG "/root/.epass/asset.log"
+#define PRTS_ORDER_FILE "/root/.epass/epass_oporder.txt"
 #define PRTS_ASSET_VERSION_NUMBER 2
 #define PRTS_ASSET_CONFIG_FILENAME "epconfig.json"
 #define PRTS_ASSET_DIR "/assets/"
@@ -71,7 +71,7 @@
 // ========== Apps Configuration ==========
 #define APPS_MAX 64
 #define APPS_EXTMAP_MAX 128
-#define APPS_PARSE_LOG "/root/apps.log"
+#define APPS_PARSE_LOG "/root/.epass/apps.log"
 #define APPS_CONFIG_VERSION 2
 #define APPS_CONFIG_FILENAME "appconfig.json"
 #define APPS_DIR "/app/"

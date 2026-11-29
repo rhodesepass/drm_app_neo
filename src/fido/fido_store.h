@@ -22,7 +22,7 @@
 #define FIDO_STORE_TAR_PATH EPASS_PC_DATA_DIR "/fido_keys.tar"
 #define FIDO_STORE_STAGING_DIR EPASS_PC_DATA_DIR "/fido_import"
 #else
-#define FIDO_STORE_DIR "/root/.fido"
+#define FIDO_STORE_DIR "/root/.epass/.fido"
 #define FIDO_STORE_TAR_PATH "/sd/fido_keys.tar"
 #define FIDO_STORE_STAGING_DIR "/tmp/fido_import"
 #endif
