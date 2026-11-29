@@ -315,6 +315,21 @@ set(FONT_DIR   ${CMAKE_SOURCE_DIR}/font)
 file(GLOB RES_PNG  CONFIGURE_DEPENDS ${ASSETS_DIR}/*.png ${ASSETS_DIR}/*.c8)
 file(GLOB RES_FONT CONFIGURE_DEPENDS ${FONT_DIR}/*.otf)
 
+# 两档共用一份 fallback；资源单独更新时也要复制，无需重新链接播放器。
+function(add_fallback_assets app_360 app_720)
+  set(copy_script "${CMAKE_CURRENT_BINARY_DIR}/copy_fallback_$<CONFIG>.cmake")
+  set(fallback_dir "${ASSETS_DIR}/fallback")
+  file(GLOB_RECURSE files RELATIVE "${fallback_dir}" CONFIGURE_DEPENDS "${fallback_dir}/*")
+  set(copy_commands "")
+  foreach(file IN LISTS files)
+    string(APPEND copy_commands "configure_file([[${fallback_dir}/${file}]] [[$<TARGET_FILE_DIR:${app_720}>/res/fallback/${file}]] COPYONLY)\n")
+  endforeach()
+  file(GENERATE OUTPUT "${copy_script}" CONTENT "${copy_commands}")
+  add_custom_target(copy_fallback_assets COMMAND ${CMAKE_COMMAND} -P "${copy_script}" VERBATIM)
+  add_dependencies(${app_360} copy_fallback_assets)
+  add_dependencies(${app_720} copy_fallback_assets)
+endfunction()
+
 # ============================================================================
 # 可执行 —— 一次产出两档分辨率 (360x640 / 720x1280)，源码共用，仅屏宏不同。
 # name: 可执行名; screen_define: 屏宏 (覆盖 config.h 的兜底默认)
@@ -374,7 +389,6 @@ function(add_epass_target name screen_define)
   add_custom_command(TARGET ${name} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory ${RES_OUT_DIR}
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RES_PNG}  ${RES_OUT_DIR}/
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${ASSETS_DIR}/fallback ${RES_OUT_DIR}/fallback
     COMMENT "Copying assets -> res/ next to ${name}"
     VERBATIM
   )
@@ -400,6 +414,7 @@ endif()
 if(NOT TARGET_PC)
   add_epass_target(app_360 USE_360_640_SCREEN)
   add_epass_target(app_720 USE_720_1280_SCREEN)
+  add_fallback_assets(app_360 app_720)
 endif()
 
 # ============================================================================
@@ -483,7 +498,6 @@ if(TARGET_PC)
       COMMAND ${CMAKE_COMMAND} -E make_directory ${RES_OUT_DIR}/fonts
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RES_PNG}  ${RES_OUT_DIR}/
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RES_FONT} ${RES_OUT_DIR}/fonts/
-      COMMAND ${CMAKE_COMMAND} -E copy_directory ${ASSETS_DIR}/fallback ${RES_OUT_DIR}/fallback
       COMMAND ${CMAKE_COMMAND} -E make_directory ${PCDATA_OUT_DIR}/assets
       COMMAND ${CMAKE_COMMAND} -E make_directory ${PCDATA_OUT_DIR}/app
       COMMAND ${CMAKE_COMMAND} -E make_directory ${PCDATA_OUT_DIR}/dispimg
@@ -494,6 +508,7 @@ if(TARGET_PC)
 
   add_epass_pc_target(app_pc_360 USE_360_640_SCREEN)
   add_epass_pc_target(app_pc_720 USE_720_1280_SCREEN)
+  add_fallback_assets(app_pc_360 app_pc_720)
   if(EPASS_ENABLE_SPINE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(tests/foreground.cmake)
   endif()

@@ -3,7 +3,12 @@
     "uuid": "3de46ad7-11a1-4eda-bb64-a692f5873a53",
     "name": "空素材默认展示",
     "description": "默认素材,防止没有素材程序崩溃。",
-    "screen": "360x640",
+    "screen": "720x1280",
+    "intro": {
+        "enabled": true,
+        "file": "intro.mp4",
+        "duration": 3350000
+    },
     "loop": {
         "file": "loop_1.mp4"
     },
@@ -13,6 +18,13 @@
             "duration": 200000,
             "background_color": "#000000",
             "image":"pr_glitch.jpg"
+        }
+    },
+    "transition_loop": {
+        "type": "fade",
+        "options": {
+            "duration": 150000,
+            "image": "intro.png"
         }
     }
 }
