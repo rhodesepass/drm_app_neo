@@ -22,6 +22,7 @@ typedef enum {
 typedef struct {
     int index;
     char app_name[40];
+    char app_version[32];
     uuid_t uuid;
     char description[256];
     char icon_path[128];
@@ -33,7 +34,7 @@ typedef struct {
     app_type_t type;
 
     // background app 专属参数
-    int pid;
+    atomic_int pid;
 } app_entry_t;
 
 typedef struct {
@@ -51,6 +52,7 @@ typedef struct {
 typedef struct {
     app_entry_t apps[APPS_MAX];
     int app_count;
+    pthread_mutex_t scan_lock;
 
     apps_extmap_t extmap;
 

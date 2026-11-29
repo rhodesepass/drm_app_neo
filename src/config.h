@@ -215,7 +215,6 @@
 #define OVERLAY_ARKNIGHTS_TOP_RIGHT_ARROW_OFFSET_Y (100 * UI_SCALE)
 
 // ========== DRM Warpper Layer Configuration ==========
-#define DRM_WARPPER_LAYER_UI 2
 #define DRM_WARPPER_LAYER_OVERLAY 1
 #define DRM_WARPPER_LAYER_VIDEO 0
 
@@ -224,8 +223,16 @@
 // 0 = 回退 ARGB8888(A/B 对比与硬件翻车回滚用)。
 // 需要板级内核 patch: F1C 的 0029(DEBE) / D1s 的 0010(DE2 mixer)。
 // 硬件约束两边一致: 调色板每通道唯一(四个 overlay 共享一张表); C8 不能缩放
-// (overlay 本不缩放); C8 恒占 alpha plane 名额(NV12+C8+RGB565 组合够用)。
+// (overlay 本不缩放); 视频之上仅启用一张 UI / overlay 共用的 C8 前景。
 #define OVERLAY_USE_C8 1
+
+/* 720 档 BOE 面板约 59 Hz，菜单动画按一帧的时间片采样。 */
+#if defined(USE_720_1280_SCREEN) && (!EPASS_PLATFORM_F1C || defined(EPASS_PC_TARGET))
+#define UI_ACTIVE_FRAME_MS 17
+#define UI_PLANE_MOTION_MS UI_ACTIVE_FRAME_MS
+#else
+#define UI_PLANE_MOTION_MS 25
+#endif
 
 #if OVERLAY_USE_C8
 #define OVERLAY_BPP 1
@@ -245,7 +252,7 @@
 // ---------- C8 调色板分段(见 src/render/c8pal.h) ----------
 // 烘焙段 0..95 编译期固定(c8pal_baked.h, tools/gen_c8.sh 生成):
 //   0 透明 | 1 黑 | 2 白 | 3..10 白 alpha ramp | 11..18 黑 alpha ramp |
-//   19..32 灰阶 14 级 | 33..95 装饰素材聚类 63 项
+//   19..32 灰阶 14 级 | 33 拐角深灰 | 34..95 装饰素材聚类 62 项
 // 动态段 96..254:每个 owner(opinfo/transition)在 load 阶段把自己需要的
 // 全部颜色攒进 params 的"颜色池",show 入口在层离屏时恢复烘焙段+写池+commit。
 // 落盘走 LUT 最近反查,只认颜色不认位置,池内顺序无所谓。

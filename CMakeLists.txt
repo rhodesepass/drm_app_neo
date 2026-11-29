@@ -5,24 +5,28 @@ include(FetchContent)
 # ============================================================================
 # Git 版本信息
 # ============================================================================
+set(EPASS_VERSION_SOURCE "${CMAKE_SOURCE_DIR}" CACHE PATH "Source checkout for build identification")
 find_package(Git QUIET)
-if(GIT_FOUND)
+if(GIT_FOUND AND EXISTS "${EPASS_VERSION_SOURCE}/.git")
   execute_process(
-      COMMAND ${GIT_EXECUTABLE} describe --tags --dirty
-      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+      COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
+      WORKING_DIRECTORY "${EPASS_VERSION_SOURCE}"
       OUTPUT_VARIABLE GIT_TAG
       OUTPUT_STRIP_TRAILING_WHITESPACE
       ERROR_QUIET
   )
   execute_process(
       COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
-      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+      WORKING_DIRECTORY "${EPASS_VERSION_SOURCE}"
       OUTPUT_VARIABLE GIT_COMMIT
       OUTPUT_STRIP_TRAILING_WHITESPACE
       ERROR_QUIET
   )
+elseif(EPASS_SOURCE_REVISION)
+  set(GIT_TAG "build")
+  string(SUBSTRING "${EPASS_SOURCE_REVISION}" 0 8 GIT_COMMIT)
 else()
-  set(GIT_TAG "unknown")
+  set(GIT_TAG "local")
   set(GIT_COMMIT "unknown")
 endif()
 message(STATUS "Git tag: ${GIT_TAG}")
@@ -61,6 +65,27 @@ else()
   message(FATAL_ERROR "EPASS_PLATFORM must be f1c or d1s (got '${EPASS_PLATFORM}')")
 endif()
 message(STATUS "EPASS_PLATFORM=${EPASS_PLATFORM}")
+
+if(TARGET_PC OR EPASS_PLATFORM STREQUAL "d1s")
+  set(_menu_row_cache_default ON)
+else()
+  set(_menu_row_cache_default OFF)
+endif()
+option(EPASS_MENU_ROW_CACHE "Cache rendered C8 main menu scanlines" ${_menu_row_cache_default})
+set_property(SOURCE src/ui_screens/row_cache.c APPEND PROPERTY
+  COMPILE_DEFINITIONS EPASS_MENU_ROW_CACHE=$<BOOL:${EPASS_MENU_ROW_CACHE}>)
+
+if(TARGET_PC OR EPASS_PLATFORM STREQUAL "d1s")
+  set(_epass_draw_lines 128)
+else()
+  set(_epass_draw_lines 16)
+endif()
+set(EPASS_UI_DRAW_LINES ${_epass_draw_lines} CACHE STRING "ARGB8888 partial draw buffer height in full-width rows")
+if(NOT EPASS_UI_DRAW_LINES MATCHES "^[1-9][0-9]*$" OR EPASS_UI_DRAW_LINES GREATER 640)
+  message(FATAL_ERROR "EPASS_UI_DRAW_LINES must be between 1 and 640")
+endif()
+set_property(SOURCE src/render/lvgl_drm_warp.c APPEND PROPERTY
+  COMPILE_DEFINITIONS EPASS_UI_DRAW_LINES=${EPASS_UI_DRAW_LINES})
 
 set(EPASS_UI_C8_CACHE_BITS 13 CACHE STRING "log2 of the number of ARGB color lookup cache slots")
 if(NOT EPASS_UI_C8_CACHE_BITS MATCHES "^(10|11|12|13|14|15|16)$")
@@ -216,7 +241,6 @@ set(EPASS_SOURCES
   src/render/lvgl_drm_warp.c
   src/render/fbdraw.c
   src/render/c8pal.c
-  src/render/ui_palette.c
   src/render/video_memory_budget.c
 
   src/ui/font_registry.c
@@ -230,6 +254,9 @@ set(EPASS_SOURCES
   src/ui_screens/screen_manager.c
   src/ui_screens/styles.c
   src/ui_screens/screens/screen_common.c
+  src/ui_screens/handoff.c
+  src/ui_screens/row_cache.c
+  src/render/ui_palette.c
   src/ui_screens/screens/screen_mainmenu.c
   src/ui_screens/screens/screen_oplist.c
   src/ui_screens/screens/screen_sysinfo.c
@@ -237,6 +264,13 @@ set(EPASS_SOURCES
   src/ui_screens/screens/screen_displayimg.c
   src/ui_screens/screens/screen_filemanager.c
   src/ui_screens/screens/screen_settings.c
+  src/ui_screens/screens/screen_fido.c
+  src/ui_screens/screens/screen_maintain.c
+  src/fido/fido_store.c
+  src/system/boot_info.c
+  src/system/boot_source.c
+  src/system/factory_reset.c
+  src/system/sd_format.c
   src/ui_screens/screens/screen_applist.c
   src/ui_screens/screens/screen_warning.c
   src/ui_screens/screens/screen_confirm.c
@@ -460,7 +494,14 @@ if(TARGET_PC)
 
   add_epass_pc_target(app_pc_360 USE_360_640_SCREEN)
   add_epass_pc_target(app_pc_720 USE_720_1280_SCREEN)
+  if(EPASS_ENABLE_SPINE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(tests/foreground.cmake)
+  endif()
   message(STATUS "PC targets enabled: app_pc_360 / app_pc_720")
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(tests/c8_bench.cmake)
 endif()
 
 if(NOT CMAKE_CROSSCOMPILING)

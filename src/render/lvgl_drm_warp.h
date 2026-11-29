@@ -14,10 +14,8 @@ typedef struct {
 
     lv_display_t * disp;
 
-    // 单 buffer 直绘：挂载一次后 LVGL partial 渲染，flush 时按脏区拷进这块扫描帧缓冲。
-    // 省掉了第二块整屏 FB(720x1280x2≈1.84M)，代价是绘制期可能和 DEBE 扫描撞上产生轻微撕裂。
-    buffer_object_t ui_buf;
-    // LVGL partial 模式的绘制暂存(堆内存，仅 CPU 用)，约 1/10 屏。
+    overlay_t *overlay;
+    bool ui_owns_plane;
     uint8_t *partial_buf;
 
     lv_indev_t *keypad_indev;

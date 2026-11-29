@@ -1,7 +1,3 @@
-//
-// USB 功能选择屏 —— usb_aio_handler 检测到主机枚举（greeter ENABLE）后经 IPC 弹出。
-// 用户选中一项即回填 uix_session 并回 spinner(隐藏)；不选则由 UIX 超时收屏。
-//
 #include "screen_usbselect.h"
 
 #include "screen_common.h"
@@ -10,69 +6,219 @@
 #include "ui_metrics.h"
 #include "icons.h"
 #include "ui/uix_session.h"
+#include "ui/ui_theme.h"
+#include "dialog_controls.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define EPASS_WEB_URL "https://epm.iccmc.cc"
+
+static const struct {
+    uix_usb_choice_t choice;
+    const char *text;
+} options[] = {
+    {UIX_USB_CHOICE_EPASS, "管理 APP"},
+    {UIX_USB_CHOICE_FIDO, "FIDO 密钥"},
+    {UIX_USB_CHOICE_MTP, "文件 / MTP"},
+    {UIX_USB_CHOICE_CHARGE_ONLY, "仅充电"},
+};
+enum { OPTION_COUNT = sizeof(options) / sizeof(options[0]) };
 
 static struct {
-    lv_obj_t *btn[4]; // 与 uix_usb_choice_t 下标一致
+    lv_obj_t *summary;
+    lv_obj_t *title;
+    lv_obj_t *hint;
+    lv_obj_t *brief_title;
+    lv_obj_t *brief_body;
+    lv_obj_t *qr_box;
+    hf_menu_item_t items[OPTION_COUNT];
+    lv_obj_t *marks[OPTION_COUNT];
     uint32_t session_id;
-    uint32_t func_mask; // show 记录,create 懒建时也要按它应用 (0 视作全显)
+    uint32_t func_mask;
+    screen_id_t return_screen;
 } self;
 
-static void apply_func_mask(void)
+static uint32_t current_mode_bit(void)
 {
-    uint32_t mask = self.func_mask ? self.func_mask : 0xF;
-    for (int i = 0; i < 4; i++) {
-        if (!self.btn[i]) continue;
-        if (mask & (1u << i))
-            lv_obj_remove_flag(self.btn[i], LV_OBJ_FLAG_HIDDEN);
-        else
-            lv_obj_add_flag(self.btn[i], LV_OBJ_FLAG_HIDDEN);
+    return (self.func_mask >> UIX_USB_CURRENT_SHIFT) & UIX_USB_MODE_MASK;
+}
+
+static void show_brief(uix_usb_choice_t choice)
+{
+    const char *title = "";
+    const char *body = "";
+    bool qr = false;
+    char fido[384];
+    if (!self.brief_body) return;
+    switch (choice) {
+    case UIX_USB_CHOICE_EPASS:
+        title = "管理 APP";
+        body = "用浏览器或手机 APP 管理本机。打开下面的地址，或扫描二维码。\n" EPASS_WEB_URL;
+        qr = true;
+        break;
+    case UIX_USB_CHOICE_FIDO: {
+        uint32_t rgb = lv_color_to_u32(ui_color(UI_C_DANGER)) & 0xffffffu;
+        snprintf(fido, sizeof(fido),
+                 "插入后，电脑会把本机认成一把 FIDO 密钥，网站可以用它注册和登录。\n"
+                 "#%06x 这不安全。#私钥以明文存在本机，没有安全芯片。只适合试用，不要用于重要账户。",
+                 rgb);
+        title = "FIDO 密钥";
+        body = fido;
+        break;
+    }
+    case UIX_USB_CHOICE_MTP:
+        title = "文件 / MTP";
+        body = "插入后，电脑会把数据盘当成移动磁盘，可以直接拷入、拷出文件。";
+        break;
+    case UIX_USB_CHOICE_CHARGE_ONLY:
+        title = "仅充电";
+        body = "只为本机充电。";
+        break;
+    }
+    lv_label_set_text(self.brief_title, title);
+    lv_label_set_text(self.brief_body, body);
+    lv_obj_set_width(self.brief_body, S(qr ? 168 : 306));
+    lv_obj_set_flag(self.qr_box, LV_OBJ_FLAG_HIDDEN, !qr);
+}
+
+static void apply_options(void)
+{
+    if (!self.summary) return;
+    uint32_t mask = self.func_mask & UIX_USB_MODE_MASK;
+    if (!mask) mask = UIX_USB_MODE_MASK;
+    uint32_t selected = current_mode_bit();
+    bool manual = (self.func_mask & UIX_USB_SELECT_MANUAL) != 0;
+    int summary_height = manual ? 49 : 76;
+    int count = 0;
+    for (int i = 0; i < OPTION_COUNT; ++i)
+        if (mask & (1u << options[i].choice)) ++count;
+    int first = dialog_choices_top(count);
+    lv_obj_set_height(self.summary, S(summary_height));
+    lv_obj_set_y(self.summary, S(first - 12 - summary_height));
+    lv_obj_set_flag(self.hint, LV_OBJ_FLAG_HIDDEN, manual);
+    int visible = 0;
+    for (int i = 0; i < OPTION_COUNT; ++i) {
+        uint32_t bit = 1u << options[i].choice;
+        bool enabled = (mask & bit) != 0;
+        lv_obj_set_flag(self.items[i].row, LV_OBJ_FLAG_HIDDEN, !enabled);
+        lv_obj_set_flag(self.marks[i], LV_OBJ_FLAG_HIDDEN, !(enabled && (selected & bit)));
+        if (enabled) {
+            hf_menu_item_place(&self.items[i], first + visible * UI_MENU_ROW_STEP, visible + 1);
+            ++visible;
+        }
+    }
+    if (manual) {
+        lv_label_set_text(self.title, "USB 模式");
+    } else if (selected & mask) {
+        lv_label_set_text(self.title, "切换 USB 模式？");
+        lv_label_set_text(self.hint, "返回或等待可保留当前模式");
+    } else {
+        lv_label_set_text(self.title, "检测到 USB 连接");
+        lv_label_set_text(self.hint, "请选择 USB 模式");
     }
 }
 
-static void pick(uint32_t choice)
+static void focus_choices(void)
 {
-    uint32_t id = self.session_id;
-    self.session_id = 0;
-    screen_show(SCREEN_SPINNER);
-    uix_session_finish(id, UIX_CONFIRMED, choice);
+    lv_group_t *group = screens_group();
+    lv_group_remove_all_objs(group);
+    lv_group_set_editing(group, false);
+    uint32_t selected = current_mode_bit();
+    lv_obj_t *current = NULL;
+    for (int i = 0; i < OPTION_COUNT; ++i) {
+        lv_obj_t *row = self.items[i].row;
+        if (lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN)) continue;
+        lv_group_add_obj(group, row);
+        if (selected & (1u << options[i].choice)) current = row;
+    }
+    if (current) lv_group_focus_obj(current);
+    lv_obj_t *focused = lv_group_get_focused(group);
+    for (int i = 0; i < OPTION_COUNT; ++i)
+        if (self.items[i].row == focused) show_brief(options[i].choice);
 }
 
-static void on_mtp(lv_event_t *e)    { (void)e; pick(UIX_USB_CHOICE_MTP); }
-static void on_epass(lv_event_t *e)  { (void)e; pick(UIX_USB_CHOICE_EPASS); }
-static void on_fido(lv_event_t *e)   { (void)e; pick(UIX_USB_CHOICE_FIDO); }
-static void on_charge(lv_event_t *e) { (void)e; pick(UIX_USB_CHOICE_CHARGE_ONLY); }
+static void on_enter(lv_event_t *e)
+{
+    (void)e;
+    focus_choices();
+}
+
+void screen_usbselect_dismiss(void)
+{
+    self.session_id = 0;
+    if (screens_current() == SCREEN_USBSELECT) screen_show(self.return_screen);
+}
+
+static void finish(uix_state_t state, uint32_t choice)
+{
+    uix_session_finish(self.session_id, state, choice);
+    screen_usbselect_dismiss();
+}
+
+static void on_pick(lv_event_t *e)
+{
+    finish(UIX_CONFIRMED, (uint32_t)(uintptr_t)lv_event_get_user_data(e));
+}
+
+static void on_brief_focus(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_FOCUSED) return;
+    show_brief((uix_usb_choice_t)(uintptr_t)lv_event_get_user_data(e));
+}
+
+void screen_usbselect_escape(void)
+{
+    finish(UIX_DENIED, 0);
+}
 
 lv_obj_t *screen_usbselect_create(void)
 {
-    lv_obj_t *root = ui_screen_root();
-    add_style_fill(root, UI_SEM_PRIMARY);
+    lv_obj_t *root = ui_screen_root_bare();
+    self.summary = hf_panel(root, UI_MENU_X, 0, UI_MENU_WIDTH, 76, 241);
+    dialog_icon(self.summary, UI_ICON_MOBILE_SCREEN);
+    self.title = hf_label(self.summary, 42, 15, 152, UI_FONT_HEAD, "");
+    self.hint = hf_label(self.summary, 14, 47, 176, UI_FONT_META, "");
+    for (int i = 0; i < OPTION_COUNT; ++i) {
+        dialog_choice_create(&self.items[i], root, options[i].text, on_pick,
+                             (void *)(uintptr_t)options[i].choice);
+        lv_obj_add_event_cb(self.items[i].row, on_brief_focus, LV_EVENT_FOCUSED,
+                            (void *)(uintptr_t)options[i].choice);
+        self.marks[i] = hf_corner_icon(self.items[i].row, UI_ICON_CHECK);
+    }
 
-    lv_obj_t *icon = lv_label_create(root);
-    lv_obj_set_pos(icon, S(14), S(4)); add_style_fa_label(icon);
-    lv_label_set_text(icon, UI_ICON_MOBILE_SCREEN);
+    lv_obj_t *brief = hf_panel(root, 12, 428, 336, 196, ui_theme_is_dark() ? 225 : 245);
+    self.brief_title = hf_label(brief, 15, 14, 306, UI_FONT_HEAD, "");
+    self.brief_body = hf_label(brief, 15, 46, 306, UI_FONT_BODY, "");
+    lv_label_set_long_mode(self.brief_body, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_line_space(self.brief_body, S(2), 0);
+    lv_label_set_recolor(self.brief_body, true);
+    self.qr_box = lv_obj_create(brief);
+    lv_obj_remove_style_all(self.qr_box);
+    lv_obj_remove_flag(self.qr_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(self.qr_box, S(190), S(48));
+    lv_obj_set_size(self.qr_box, S(132), S(132));
+    lv_obj_set_style_bg_color(self.qr_box, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(self.qr_box, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(self.qr_box, S(8), 0);
+    lv_obj_t *qr = lv_qrcode_create(self.qr_box);
+    lv_qrcode_set_size(qr, S(116));
+    lv_qrcode_set_dark_color(qr, lv_color_black());
+    lv_qrcode_set_light_color(qr, lv_color_white());
+    lv_qrcode_update(qr, EPASS_WEB_URL, (uint32_t)strlen(EPASS_WEB_URL));
+    lv_obj_center(qr);
+    lv_obj_add_flag(self.qr_box, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *head = lv_label_create(root);
-    lv_obj_set_pos(head, S(83), S(4)); add_style_label_large(head);
-    lv_label_set_text(head, "检测到USB连接");
-
-    lv_obj_t *hint = lv_label_create(root);
-    lv_obj_set_pos(hint, S(83), S(37)); lv_obj_set_width(hint, S(262));
-    add_style_label_small(hint);
-    lv_label_set_text(hint, "请选择本次连接的用途");
-
-    self.btn[UIX_USB_CHOICE_EPASS]       = ui_text_button(root, 28, 80, 149, 51, UI_SEM_NEUTRAL, "管理APP", on_epass);
-    self.btn[UIX_USB_CHOICE_FIDO]        = ui_text_button(root, 187, 80, 147, 51, UI_SEM_NEUTRAL, "FIDO密钥", on_fido);
-    self.btn[UIX_USB_CHOICE_MTP]         = ui_text_button(root, 28, 137, 149, 51, UI_SEM_NEUTRAL, "文件/MTP", on_mtp);
-    self.btn[UIX_USB_CHOICE_CHARGE_ONLY] = ui_text_button(root, 187, 137, 147, 51, UI_SEM_NEUTRAL, "仅充电", on_charge);
-
-    apply_func_mask();
+    apply_options();
+    lv_obj_add_event_cb(root, on_enter, LV_EVENT_SCREEN_LOAD_START, NULL);
     return root;
 }
 
 void screen_usbselect_show(uint32_t session_id, uint32_t func_mask)
 {
+    if (screens_current() != SCREEN_USBSELECT) self.return_screen = screens_current();
     self.session_id = session_id;
     self.func_mask = func_mask;
-    apply_func_mask();
-    screen_show(SCREEN_USBSELECT);
+    apply_options();
+    dialog_show(SCREEN_USBSELECT, self.summary, focus_choices);
 }

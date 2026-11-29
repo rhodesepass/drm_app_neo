@@ -4,7 +4,9 @@
 #include <unistd.h>
 
 #include "overlay/overlay.h"
+#include "overlay/opinfo.h"
 #include "config.h"
+#include "ui_metrics.h"
 #include "driver/drm_warpper.h"
 #include "utils/log.h"
 #include "utils/misc.h"
@@ -68,11 +70,12 @@ void* overlay_worker_thread(void* arg){
     while(atomic_load(&worker->running)){
         pthread_mutex_lock(&worker->mutex);
 
-        while(!worker->pending){
+        while(!worker->pending && atomic_load(&worker->running)){
             pthread_cond_wait(&worker->cond, &worker->mutex);
-            if(!atomic_load(&worker->running)){
-                goto worker_end;
-            }
+        }
+        if(!atomic_load(&worker->running)){
+            pthread_mutex_unlock(&worker->mutex);
+            break;
         }
 
         worker->pending = 0;
@@ -80,18 +83,22 @@ void* overlay_worker_thread(void* arg){
         // 在锁内领取旧计数，绘制期间新增的跳帧留给下一次，避免与 timer 写入竞争。
         int processed_skipped_frame = worker->skipped_frames;
         worker->skipped_frames = 0;
+        void (*func)(void *, int) = worker->func;
+        void *userdata = worker->userdata;
 
         pthread_mutex_unlock(&worker->mutex);
 
         // 不要持锁干耗时操作，否则堵塞prts_timer
-        worker->func(worker->userdata,processed_skipped_frame);
+        pthread_mutex_lock(&overlay->foreground_lock);
+        func(userdata, processed_skipped_frame);
+        pthread_cond_broadcast(&overlay->worker_done);
+        pthread_mutex_unlock(&overlay->foreground_lock);
 
         pthread_mutex_lock(&worker->mutex);
         worker->in_progress = 0;
         pthread_mutex_unlock(&worker->mutex);
     }
 
-worker_end:
     log_info("==> Overlay Worker Thread Ended!");
     return NULL;
 }
@@ -132,7 +139,8 @@ void overlay_worker_schedule_latest(overlay_t* overlay,void (*func)(void *userda
 
 int overlay_init(overlay_t* overlay,drm_warpper_t* drm_warpper,layer_animation_t* layer_animation){
 
-    drm_warpper_allocate_buffer(drm_warpper, DRM_WARPPER_LAYER_OVERLAY, &overlay->overlay_buf);
+    if(drm_warpper_allocate_buffer(drm_warpper, DRM_WARPPER_LAYER_OVERLAY, &overlay->overlay_buf))
+        return -1;
 
     // fbdraw 全家假设 stride == width。C8 下 pitch=360B,若内核把 dumb buffer
     // pitch 对齐到别的值会整屏错位,显式核对(8888 的 1440B 天然对齐,老路径不受影响)
@@ -143,10 +151,17 @@ int overlay_init(overlay_t* overlay,drm_warpper_t* drm_warpper,layer_animation_t
 
     memset(overlay->overlay_buf.vaddr, 0, OVERLAY_BUF_BYTES);
 
-    drm_warpper_mount_layer(drm_warpper, DRM_WARPPER_LAYER_OVERLAY, OVERLAY_WIDTH, 0, &overlay->overlay_buf);
+    if(drm_warpper_mount_layer(drm_warpper, DRM_WARPPER_LAYER_OVERLAY, OVERLAY_WIDTH, 0, &overlay->overlay_buf)){
+        drm_warpper_free_buffer(drm_warpper, DRM_WARPPER_LAYER_OVERLAY, &overlay->overlay_buf);
+        return -1;
+    }
 
     overlay->drm_warpper = drm_warpper;
     overlay->layer_animation = layer_animation;
+    pthread_mutex_init(&overlay->foreground_lock, NULL);
+    pthread_cond_init(&overlay->worker_done, NULL);
+    pthread_mutex_init(&overlay->worker.mutex, NULL);
+    pthread_cond_init(&overlay->worker.cond, NULL);
 
     atomic_store(&overlay->worker.running, 1);
     if (pthread_create(&overlay->worker.thread, NULL, overlay_worker_thread, overlay) != 0) {
@@ -161,26 +176,28 @@ int overlay_init(overlay_t* overlay,drm_warpper_t* drm_warpper,layer_animation_t
 }
 
 int overlay_destroy(overlay_t* overlay){
+    pthread_mutex_lock(&overlay->worker.mutex);
     atomic_store(&overlay->worker.running, 0);
     pthread_cond_signal(&overlay->worker.cond);
+    pthread_mutex_unlock(&overlay->worker.mutex);
     pthread_join(overlay->worker.thread, NULL);
+    layer_animation_invalidate(overlay->layer_animation, DRM_WARPPER_LAYER_OVERLAY);
+    drm_warpper_flush_layer(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY);
     drm_warpper_free_buffer(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, &overlay->overlay_buf);
     return 0;
 }
 
 
-// 这个终止函数的调用者一般是 PRTS自己的timer回调
-// PRTS那边定时器周期比较长，而且这边request stop，最差情况下应该是多渲染一帧之后再退出
-// 现在我们还是用轮询的方式来做的。
-// 如果卡住prts太久，导致那边定时器被双重触发，就需要想个办法处理一下。
+// 素材归调用者所有，只有 worker 确认不会再次引用它，调用者才能卸载干员。
 void overlay_abort(overlay_t* overlay){
-    if(overlay->overlay_used == 0){
-        log_warn("overlay is not used, skip abort");
+    pthread_mutex_lock(&overlay->foreground_lock);
+    overlay_opinfo_forget_locked(overlay);
+    if(!overlay->overlay_used && !overlay->overlay_timer_handle){
+        pthread_mutex_unlock(&overlay->foreground_lock);
         return;
     }
     overlay->overlay_used = 0;
-    
-    layer_animation_ease_in_out_move(
+    if(!overlay->ui_owned) layer_animation_ease_in_out_move(
         overlay->layer_animation, 
         DRM_WARPPER_LAYER_OVERLAY,
         0, 0, 
@@ -190,7 +207,83 @@ void overlay_abort(overlay_t* overlay){
 
     overlay->request_abort = 1;
     while(overlay->overlay_timer_handle){
-        usleep(50 * 1000);
+        pthread_cond_wait(&overlay->worker_done, &overlay->foreground_lock);
     }
-    return;
+    pthread_mutex_unlock(&overlay->foreground_lock);
+}
+
+static bool hide_overlay_locked(overlay_t *overlay){
+    static const unsigned remaining[] = {192, 128, 64, 24, 0};
+    drm_warpper_t *drm = overlay->drm_warpper;
+    const int plane = DRM_WARPPER_LAYER_OVERLAY;
+    int x, y, alpha;
+    // 排在最后一次旧动画写入之后读取姿态，半途打断入场时不会跳回正中央。
+    layer_animation_invalidate(overlay->layer_animation, plane);
+    if(drm_warpper_flush_layer(drm, plane) != 0 ||
+       drm_warpper_get_layer_pose(drm, plane, &x, &y, &alpha) != 0)
+        return false;
+    if(alpha == 0 || x <= -OVERLAY_WIDTH || x >= SCREEN_WIDTH ||
+       y <= -OVERLAY_HEIGHT || y >= SCREEN_HEIGHT)
+        return drm_warpper_set_layer_pose(drm, plane, x, y, 0, true) == 0;
+    for(size_t i = 0; i < sizeof(remaining) / sizeof(remaining[0]); ++i){
+        int weight = remaining[i];
+        int next_x = x - S(16) * (255 - weight) / 255;
+        if(drm_warpper_set_layer_pose(drm, plane, next_x, y, alpha * weight / 255, true) != 0){
+            if(i && drm_warpper_set_layer_pose(drm, plane, x, y, alpha, true) != 0)
+                log_warn("could not restore the overlay pose after interrupted hide");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool overlay_handoff_reveal_locked(overlay_t *overlay){
+    static const unsigned opacity[] = {48, 112, 176, 224, 255};
+    for(size_t i = 0; i < sizeof(opacity) / sizeof(opacity[0]); ++i){
+        int alpha = opacity[i];
+        int x = -S(16) * (255 - alpha) / 255;
+        if(drm_warpper_set_layer_pose(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY,
+                                     x, 0, alpha, true) != 0){
+            // 完整帧已就绪；瞬时失败时直接收敛到目标姿态。
+            return drm_warpper_set_layer_pose(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY,
+                                              0, 0, 255, true) == 0;
+        }
+    }
+    return true;
+}
+
+bool overlay_ui_acquire(overlay_t *overlay){
+    pthread_mutex_lock(&overlay->foreground_lock);
+    if(!overlay->ui_owned){
+        if(!hide_overlay_locked(overlay)){
+            pthread_mutex_unlock(&overlay->foreground_lock);
+            return false;
+        }
+        overlay->ui_owned = true;
+        overlay->foreground_generation++;
+    }
+    pthread_mutex_unlock(&overlay->foreground_lock);
+    return true;
+}
+
+bool overlay_ui_release(overlay_t *overlay){
+    pthread_mutex_lock(&overlay->foreground_lock);
+    if(overlay->ui_owned){
+        layer_animation_invalidate(overlay->layer_animation, DRM_WARPPER_LAYER_OVERLAY);
+        if(drm_warpper_flush_layer(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY) != 0){
+            pthread_mutex_unlock(&overlay->foreground_lock);
+            return false;
+        }
+        overlay->ui_owned = false;
+        if(!overlay_opinfo_restore_locked(overlay)){
+            overlay->ui_owned = true;
+            if(drm_warpper_set_layer_pose(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY,
+                                          0, OVERLAY_HEIGHT, 0, true) != 0)
+                log_warn("could not re-hide the overlay after failed handoff");
+            pthread_mutex_unlock(&overlay->foreground_lock);
+            return false;
+        }
+    }
+    pthread_mutex_unlock(&overlay->foreground_lock);
+    return true;
 }

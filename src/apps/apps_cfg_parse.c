@@ -69,6 +69,11 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
         name = path_basename(app_dir);
     }
     safe_strcpy(app->app_name, sizeof(app->app_name), name);
+    const cJSON *release = cJSON_GetObjectItem(json, "app_ver");
+    if (cJSON_IsString(release))
+        safe_strcpy(app->app_version, sizeof(app->app_version), release->valuestring);
+    else if (cJSON_IsNumber(release))
+        snprintf(app->app_version, sizeof(app->app_version), "%.12g", release->valuedouble);
 
     // 解析 uuid
 

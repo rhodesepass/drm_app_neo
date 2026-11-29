@@ -8,7 +8,10 @@
 #include <stdlib.h>
 
 #include <lvgl/lvgl.h>
+#include <lvgl/src/draw/sw/lv_draw_sw.h>
 #include "render/lvgl_drm_warp.h"
+#include "render/ui_palette.h"
+#include "ui_screens/row_cache.h"
 #include "config.h"
 #include "render/layer_animation.h"
 #include "utils/log.h"
@@ -27,6 +30,10 @@
 #include "ui_screens/ui_preview.h"
 #include "ui_screens/ui_plane.h"
 
+#ifndef EPASS_UI_DRAW_LINES
+#define EPASS_UI_DRAW_LINES 16
+#endif
+
 static uint32_t lvgl_drm_warp_tick_get_cb(void)
 {
     return (uint32_t)(get_mono_us() / 1000);
@@ -35,21 +42,14 @@ static uint32_t lvgl_drm_warp_tick_get_cb(void)
 static void lvgl_drm_warp_flush_cb(lv_display_t * disp, const lv_area_t * area, uint8_t * px_map)
 {
     lvgl_drm_warp_t *lvgl_drm_warp = (lvgl_drm_warp_t *)lv_display_get_driver_data(disp);
-    buffer_object_t *fb = &lvgl_drm_warp->ui_buf;
-
-    // partial 模式：area 是脏矩形，px_map 里是紧凑排布(stride = 区域宽)的 RGB565。
-    // 逐行 memcpy 进扫描 FB 对应位置(FB 行跨度用 pitch，可能含对齐 padding)。
-    const int32_t x1 = area->x1;
-    const int32_t y1 = area->y1;
-    const int32_t h  = lv_area_get_height(area);
-    const uint32_t line_bytes = (uint32_t)lv_area_get_width(area) * 2;
-
-    uint8_t *dst = fb->vaddr + (uint32_t)y1 * fb->pitch + (uint32_t)x1 * 2;
-    const uint8_t *src = px_map;
-    for (int32_t y = 0; y < h; y++) {
-        memcpy(dst, src, line_bytes);
-        dst += fb->pitch;
-        src += line_bytes;
+    if (lvgl_drm_warp->ui_owns_plane && screens_palette_ready()) {
+        buffer_object_t *fb = &lvgl_drm_warp->overlay->overlay_buf;
+        uint32_t stride = lv_display_get_buf_active(disp)->header.stride;
+        uint8_t *dst = fb->vaddr + (size_t)area->y1 * fb->pitch + area->x1;
+        if (!menu_row_cache_flush(disp, area, px_map, stride, dst, fb->pitch)) {
+            for (int y = area->y1; y <= area->y2; ++y, px_map += stride, dst += fb->pitch)
+                ui_palette_row(dst, (const uint32_t *)px_map, lv_area_get_width(area));
+        }
     }
 
     if (lv_display_flush_is_last(disp))
@@ -71,38 +71,33 @@ static void* lvgl_drm_warp_thread_entry(void *arg){
 
 
 // key_enc_evdev 的 input_cb：转发到手写屏的导航状态机。
-static void screen_key_event_cb(uint32_t key){
-    screens_handle_key(key);
+static bool screen_key_event_cb(uint32_t key){
+    return screens_handle_key(key);
 }
 
-// 覆盖导航层弱符号:过渡动画期间由屏管理器静音/解禁物理按键。
-void ui_hook_input_mute(bool mute){
-    key_enc_evdev_mute(mute);
-}
 int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper,layer_animation_t *layer_animation,prts_t *prts,apps_t *apps){
 
     lvgl_drm_warp->drm_warpper = drm_warpper;
     lvgl_drm_warp->layer_animation = layer_animation;
     atomic_store(&lvgl_drm_warp->frame_ready, 0);
 
-    // 单 buffer 直绘(同 overlay)：只分配一块扫描 FB，挂载一次后不走 flip 队列。
-    if (drm_warpper_allocate_buffer(drm_warpper, DRM_WARPPER_LAYER_UI, &lvgl_drm_warp->ui_buf) != 0)
-        return -1;
-    memset(lvgl_drm_warp->ui_buf.vaddr, 0, lvgl_drm_warp->ui_buf.size);
-    if (drm_warpper_mount_layer(drm_warpper, DRM_WARPPER_LAYER_UI, 0, SCREEN_HEIGHT, &lvgl_drm_warp->ui_buf) != 0)
-        return -1;
+    lvgl_drm_warp->overlay = prts->overlay;
 
+#if defined(LV_DRAW_SW_HAS_SET_THREADED) && (defined(EPASS_PC_TARGET) || !EPASS_PLATFORM_F1C)
+    lv_draw_sw_set_threaded(false);
+#endif
     lv_init();
     lv_tick_set_cb(lvgl_drm_warp_tick_get_cb);
 
-    // partial 绘制暂存：约 1/10 屏，够容纳单次脏区渲染，超出部分 LVGL 自动分块多次 flush。
-    const size_t partial_sz = (size_t)UI_WIDTH * (UI_HEIGHT / 10) * 2;
+    const size_t partial_sz = (size_t)UI_WIDTH * EPASS_UI_DRAW_LINES * sizeof(uint32_t);
     lvgl_drm_warp->partial_buf = malloc(partial_sz);
     if (!lvgl_drm_warp->partial_buf) return -1;
 
     lv_display_t * disp;
     disp = lv_display_create(UI_WIDTH, UI_HEIGHT);
     if (!disp) return -1;
+    lv_display_set_color_format(disp, LV_COLOR_FORMAT_ARGB8888);
+    lv_obj_set_style_bg_opa(lv_display_get_layer_bottom(disp), LV_OPA_TRANSP, 0);
     lv_display_set_buffers(disp,
         lvgl_drm_warp->partial_buf,
         NULL,
@@ -112,8 +107,7 @@ int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper
     lvgl_drm_warp->disp = disp;
     lv_display_set_driver_data(disp, lvgl_drm_warp);
     lv_display_set_flush_cb(disp, lvgl_drm_warp_flush_cb);
-    // lv_display_set_flush_wait_cb(disp, lvgl_drm_warp_flush_wait_cb);
-    lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565);
+    menu_row_cache_use_display(disp);
 
     lvgl_drm_warp->key_enc_evdev.input_cb = screen_key_event_cb;
     /* dev_path 置空：扫描所有 /dev/input/event* 中带导航键的设备 */
@@ -125,7 +119,7 @@ int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper
     font_registry_init();
     ui_backend_init(prts, apps);
     ui_theme_apply(ui_backend_theme_get());   // 按存档应用深/浅主题(顺带把中文字体设成主题默认)
-    ui_plane_device_bind(layer_animation);
+    ui_plane_device_bind(lvgl_drm_warp);
     filemanager_init(apps);
     screens_init();
     lv_indev_set_group(lvgl_drm_warp->keypad_indev, screens_group());
@@ -149,7 +143,7 @@ int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper
 void lvgl_drm_warp_destroy(lvgl_drm_warp_t *lvgl_drm_warp){
     atomic_store(&lvgl_drm_warp->running, 0);
     pthread_join(lvgl_drm_warp->lvgl_thread, NULL);
-    drm_warpper_free_buffer(lvgl_drm_warp->drm_warpper, DRM_WARPPER_LAYER_UI, &lvgl_drm_warp->ui_buf);
+    ui_plane_release();
     free(lvgl_drm_warp->partial_buf);
     key_enc_evdev_destroy(&lvgl_drm_warp->key_enc_evdev);
     ui_services_destroy();

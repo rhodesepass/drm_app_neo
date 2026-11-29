@@ -20,7 +20,7 @@ typedef enum {
 // 两种 overlay.type 在解析阶段被翻译成一张"元素列表"，由同一个 worker 状态机驱动：
 //   - image  -> 1 个静态 image 元素
 //   - custom -> epconfig.json 里 overlay.options.elements 的直接映射
-// arknights 类型不走引擎，用 overlay_opinfo_show_arknights() 的专用实现。
+// arknights 使用专用的模板绘制路径。
 // ============================================================================
 
 typedef enum {
@@ -106,7 +106,7 @@ typedef struct {
     uint32_t* image_addr;
 } olopinfo_element_t;
 
-typedef struct {
+typedef struct olopinfo_params {
     opinfo_type_t type;
 
     char spine_path[256];
@@ -181,8 +181,7 @@ void overlay_opinfo_free_image(olopinfo_params_t* params);
 // 释放整张元素列表（先 free 图片再 free 数组）
 void overlay_opinfo_free_elements(olopinfo_params_t* params);
 
-// image / custom 显示入口：驱动 params->elements
-void overlay_opinfo_show_elements(overlay_t* overlay, olopinfo_params_t* params);
-
-// arknights 显示入口：专用实现
-void overlay_opinfo_show_arknights(overlay_t* overlay, olopinfo_params_t* params);
+// 归还共享前景时还原当前干员的内容。
+void overlay_opinfo_show(overlay_t *overlay, olopinfo_params_t *params);
+bool overlay_opinfo_restore_locked(overlay_t *overlay);
+void overlay_opinfo_forget_locked(overlay_t *overlay);

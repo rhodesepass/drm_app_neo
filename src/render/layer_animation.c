@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 
 #include "render/layer_animation.h"
 #include "utils/timer.h"
@@ -6,8 +7,24 @@
 #include "utils/log.h"
 #include "lvgl.h"
 
+static pthread_mutex_t animation_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void layer_animation_invalidate(layer_animation_t *animation, int layer_id){
+    pthread_mutex_lock(&animation_lock);
+    animation->generation[layer_id]++;
+    pthread_mutex_unlock(&animation_lock);
+}
+
+static unsigned layer_generation(layer_animation_t *animation, int layer_id){
+    pthread_mutex_lock(&animation_lock);
+    unsigned generation = animation->generation[layer_id];
+    pthread_mutex_unlock(&animation_lock);
+    return generation;
+}
+
 int layer_animation_init(layer_animation_t *layer_animation,drm_warpper_t *drm_warpper){
     layer_animation->drm_warpper = drm_warpper;
+    memset(layer_animation->generation, 0, sizeof(layer_animation->generation));
     log_info("==> Layer Animation Initialized!");
     return 0;
 }
@@ -15,25 +32,24 @@ int layer_animation_init(layer_animation_t *layer_animation,drm_warpper_t *drm_w
 static void layer_animation_move_cb(void *userdata,bool is_last){
     layer_animation_move_data_t *move_data = (layer_animation_move_data_t *)userdata;
 
-    // log_debug("layer_animation_move_cb: i=%d, step_count=%d", move_data->i, move_data->step_count);
-    if(move_data->i >= move_data->step_count){
-        log_error("i >= step_count??");
-        move_data->i = move_data->step_count - 1;
+    (void)is_last;
+    pthread_mutex_lock(&animation_lock);
+    if(move_data->generation == move_data->animation->generation[move_data->layer_id]){
+        drm_warpper_set_layer_coord(
+            move_data->animation->drm_warpper,
+            move_data->layer_id,
+            move_data->xarr[move_data->i],
+            move_data->yarr[move_data->i]
+        );
     }
-    drm_warpper_set_layer_coord(
-        move_data->drm_warpper, 
-        move_data->layer_id, 
-        move_data->xarr[move_data->i], 
-        move_data->yarr[move_data->i]
-    );
-    move_data->i++;
-
-    if (is_last){
+    // SIGEV_THREAD 的最后一次回调可能先于较早的回调拿到锁。
+    if (++move_data->i == move_data->step_count){
         log_debug("Layer Animation Move Finished!");
         free(move_data->xarr);
         free(move_data->yarr);
         free(move_data);
     }
+    pthread_mutex_unlock(&animation_lock);
 }
 
 int layer_animation_cubic_bezier_move(layer_animation_t *layer_animation,int layer_id,int xs,int ys,int xe,int ye,int ctlx1,int ctly1,int ctx2,int cty2,int duration,int delay){
@@ -63,7 +79,8 @@ int layer_animation_cubic_bezier_move(layer_animation_t *layer_animation,int lay
 
     move_data->layer_id = layer_id;
     move_data->step_count = step_count;
-    move_data->drm_warpper = layer_animation->drm_warpper;
+    move_data->animation = layer_animation;
+    move_data->generation = layer_generation(layer_animation, layer_id);
 
     move_data->i = 0;
     for (int i = 0; i < step_count; i++){
@@ -163,27 +180,21 @@ int layer_animation_ease_move(layer_animation_t *layer_animation,int layer_id,in
 
 static void layer_animation_fade_cb(void *userdata,bool is_last){
     layer_animation_fade_data_t *fade_data = (layer_animation_fade_data_t *)userdata;
-    if(fade_data->i >= fade_data->step_count){
-        log_error("i >= step_count??");
-        fade_data->i = fade_data->step_count - 1;
-    }
-    drm_warpper_set_layer_alpha(
-        fade_data->drm_warpper, 
-        fade_data->layer_id, 
-        fade_data->alphaarr[fade_data->i]
-    );
-    fade_data->i++;
-
-    if (is_last){
+    (void)is_last;
+    pthread_mutex_lock(&animation_lock);
+    if(fade_data->generation == fade_data->animation->generation[fade_data->layer_id]){
         drm_warpper_set_layer_alpha(
-            fade_data->drm_warpper, 
-            fade_data->layer_id, 
-            fade_data->alphaarr[fade_data->step_count - 1]
+            fade_data->animation->drm_warpper,
+            fade_data->layer_id,
+            fade_data->alphaarr[fade_data->i]
         );
+    }
+    if (++fade_data->i == fade_data->step_count){
         log_debug("Layer Animation Fade Finished!");
         free(fade_data->alphaarr);
         free(fade_data);
     }
+    pthread_mutex_unlock(&animation_lock);
 }
 
 int layer_animation_fade_in(layer_animation_t *layer_animation,int layer_id,int duration,int delay){
@@ -205,7 +216,8 @@ int layer_animation_fade_in(layer_animation_t *layer_animation,int layer_id,int 
     }
     fade_data->layer_id = layer_id;
     fade_data->step_count = step_count;
-    fade_data->drm_warpper = layer_animation->drm_warpper;
+    fade_data->animation = layer_animation;
+    fade_data->generation = layer_generation(layer_animation, layer_id);
     fade_data->i = 0;
     for (int i = 0; i < step_count; i++){
         fade_data->alphaarr[i] = 0 + (255 - 0) * i / step_count;
@@ -249,7 +261,8 @@ int layer_animation_fade_out(layer_animation_t *layer_animation,int layer_id,int
     }
     fade_data->layer_id = layer_id;
     fade_data->step_count = step_count;
-    fade_data->drm_warpper = layer_animation->drm_warpper;
+    fade_data->animation = layer_animation;
+    fade_data->generation = layer_generation(layer_animation, layer_id);
     fade_data->i = 0;
     for (int i = 0; i < step_count; i++){
         fade_data->alphaarr[i] = 255 - (255 - 0) * i / step_count;

@@ -1,105 +1,301 @@
 #include "screen_settings.h"
-
 #include "screen_common.h"
 #include "screen_manager.h"
-#include "styles.h"
+#include "screen_maintain.h"
 #include "ui_backend.h"
+#include "ui_screens/handoff.h"
 #include "ui_metrics.h"
-#include "ui/font_registry.h"
-#include "ui/ui_theme.h"
-#include "utils/log.h"
-
 #include <stdio.h>
+#include <string.h>
 
-// 把配色方案名拼成 dropdown 的换行分隔选项串 (随预设表自动增减)。
-static const char *theme_options(void)
-{
-    static char buf[256];
-    int n = ui_theme_count(), len = 0;
-    for (int i = 0; i < n && len < (int)sizeof(buf); i++) {
-        len += snprintf(buf + len, sizeof(buf) - len, "%s%s", i ? "\n" : "", ui_theme_name(i));
-    }
-    return buf;
-}
+enum { BACK, BRIGHTNESS, LOW_BATTERY, SKIP_INTRO, HIDE_OVERLAY, MODE,
+       INTERVAL, THEME, USB_MENU, FIDO, FORMAT, FACTORY, REBOOT,
+       ITEM_COUNT, VISIBLE = 7 };
 
+static const char *const names[] = {
+    "返回主菜单", "屏幕亮度", "低电量自动关机", "跳过入场动画", "不显示信息层",
+    "切换模式", "自动切换间隔", "主题", "USB 模式", "FIDO 令牌",
+    "格式化数据盘", "恢复出厂", "重启系统"
+};
+static const char *const notes[] = {
+    "", "屏幕背光档位。", "电量不足时自动关机。", "切换干员时直接进入循环播放。",
+    "切换干员时隐藏附加信息层。", "干员之间的切换方式。", "自动切换时的等待时间。",
+    "更换所有菜单的配色。", "选择 USB 模式，连接电脑时自动启用。",
+    "查看、删除、导入或导出本机通行密钥。",
+    "清除数据盘中的全部内容。", "清空设置和应用，回到出厂状态。", "立即重启设备。"
+};
+static const char *const modes[] = { "顺序播放", "随机播放", "手动切换" };
+static const char *const intervals[] = { "1 分钟", "3 分钟", "5 分钟", "10 分钟", "30 分钟" };
 static struct {
-    lv_obj_t *sw_mode, *sw_int, *theme;   // 下拉
-} self;
+    lv_obj_t *root, *panel, *row[VISIBLE], *name[VISIBLE], *value[VISIBLE], *note, *count;
+    lv_obj_t *track[VISIBLE], *thumb[VISIBLE];
+    lv_obj_t *editor, *number, *fill;
+    bool preview;
+    int first_control;
+    int values[ITEM_COUNT];
+    int focus, draft;
+    ui_usb_menu_t usb_menu;
+} ui;
 
-// ---- 开关回调 ----
-static void on_lowbat(lv_event_t *e)    { ui_backend_lowbat_trip_set(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED)); }
-static void on_no_intro(lv_event_t *e)  { ui_backend_no_intro_set(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED)); }
-static void on_no_overlay(lv_event_t *e){ ui_backend_no_overlay_set(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED)); }
-// ---- 下拉回调 ----
-static void on_sw_mode(lv_event_t *e)   { ui_backend_sw_mode_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
-static void on_sw_int(lv_event_t *e)    { ui_backend_sw_interval_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
-static void on_theme(lv_event_t *e)     { ui_backend_theme_set(lv_dropdown_get_selected(lv_event_get_target(e))); }
-// ---- 按钮 ----
-static void on_clear_cache(lv_event_t *e){ (void)e; /* 占位键: 吸收进设置屏首个 release，避免误触 slider */ }
-static void on_usb_reset(lv_event_t *e)  { (void)e; ui_backend_usb_reset(); }
-static void on_back(lv_event_t *e)       { (void)e; screen_show(SCREEN_MAINMENU); }
-
-static lv_obj_t *make_switch(lv_obj_t *root, int y, const char *text, bool on, lv_event_cb_t cb)
+static int current(int item)
 {
-    lv_obj_t *lbl = lv_label_create(root);
-    lv_obj_set_pos(lbl, S(22), S(y)); add_style_label_large(lbl); lv_label_set_text(lbl, text);
-    lv_obj_t *sw = lv_switch_create(root);
-    lv_obj_set_pos(sw, S(279), S(y)); lv_obj_set_size(sw, S(60), S(29));
-    if (on) lv_obj_add_state(sw, LV_STATE_CHECKED);
-    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
-    return sw;
+    switch (item) {
+    case BRIGHTNESS: return ui_backend_brightness_get();
+    case LOW_BATTERY: return ui_backend_lowbat_trip_get();
+    case SKIP_INTRO: return ui_backend_no_intro_get();
+    case HIDE_OVERLAY: return ui_backend_no_overlay_get();
+    case MODE: return ui_backend_sw_mode_get();
+    case INTERVAL: return ui_backend_sw_interval_get();
+    case THEME: return ui_backend_theme_get();
+    default: return 0;
+    }
 }
 
-static lv_obj_t *make_dropdown(lv_obj_t *root, int x, int y, int w, int lbl_y,
-                               const char *title, const char *opts, int sel, lv_event_cb_t cb)
+static int maximum(int item)
 {
-    lv_obj_t *t = lv_label_create(root);
-    lv_obj_set_pos(t, S(x), S(lbl_y)); add_style_label_large(t); lv_label_set_text(t, title);
-    lv_obj_t *dd = lv_dropdown_create(root);
-    lv_obj_set_pos(dd, S(x), S(y)); lv_obj_set_width(dd, S(w));
-    lv_dropdown_set_options(dd, opts);
-    lv_dropdown_set_selected(dd, sel);
-    lv_obj_set_style_text_font(dd, font_get(FONT_BODY, 14), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_add_event_cb(dd, cb, LV_EVENT_VALUE_CHANGED, NULL);
-    return dd;
+    switch (item) {
+    case BRIGHTNESS: return 9;
+    case MODE: return 2;
+    case INTERVAL: return 4;
+    case THEME: return ui_theme_count() - 1;
+    default: return 1;
+    }
+}
+
+static const char *value_text(int item, int value, char *out, size_t size)
+{
+    switch (item) {
+    case BRIGHTNESS: snprintf(out, size, "%d / 9", value); return out;
+    case LOW_BATTERY: case SKIP_INTRO: case HIDE_OVERLAY: return value ? "开" : "关";
+    case MODE: return modes[LV_CLAMP(0, value, 2)];
+    case INTERVAL: return intervals[LV_CLAMP(0, value, 4)];
+    case THEME: return ui_theme_name(value);
+    case BACK: return "‹";
+    default: return "›";
+    }
+}
+
+static bool update_text(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text) == 0) return false;
+    lv_label_set_text(label, text);
+    return true;
+}
+
+static void render_list(void)
+{
+    for (int item = BRIGHTNESS; item <= THEME; ++item) ui.values[item] = current(item);
+    int start = LV_CLAMP(0, ui.focus - 3, ITEM_COUNT - VISIBLE);
+    for (int i = 0; i < VISIBLE; ++i) {
+        int item = start + i;
+        char buf[20];
+        if (update_text(ui.name[i], names[item]))
+            hf_center_label(ui.name[i], 10, 22);
+        bool toggle = item >= LOW_BATTERY && item <= HIDE_OVERLAY;
+        lv_obj_set_flag(ui.track[i], LV_OBJ_FLAG_HIDDEN, !toggle);
+        int width = S(toggle ? 93 : 128);
+        bool resize = lv_obj_get_style_width(ui.value[i], 0) != width;
+        if (resize) lv_obj_set_width(ui.value[i], width);
+        if (update_text(ui.value[i], value_text(item, ui.values[item], buf, sizeof(buf))) || resize)
+            hf_center_label(ui.value[i], 169, 22);
+        if (toggle) {
+            bool on = ui.values[item] != 0;
+            lv_obj_set_x(ui.thumb[i], S(on ? 14 : 2));
+            lv_obj_set_style_bg_color(ui.thumb[i], hf_color(on ? UI_C_INFO : UI_C_MUTED), 0);
+            lv_obj_set_style_border_color(ui.track[i], hf_color(on ? UI_C_INFO : UI_C_MUTED), 0);
+        }
+        hf_row_selected(ui.row[i], item == ui.focus);
+    }
+    const char *note = notes[ui.focus];
+    if (ui.focus == USB_MENU) {
+        if (ui.usb_menu == UI_USB_MENU_PENDING) note = "正在打开 USB 模式选单…";
+        if (ui.usb_menu == UI_USB_MENU_FAILED) note = "无法打开 USB 模式选单。";
+    } else if (ui.focus == INTERVAL && current(MODE) == 2) {
+        note = "手动切换模式下不会定时切换。";
+    }
+    update_text(ui.note, note);
+    char count[20];
+    snprintf(count, sizeof(count), "%d / %d", ui.focus + 1, ITEM_COUNT);
+    update_text(ui.count, count);
+}
+
+static void close_editor(bool restore)
+{
+    if (ui.preview) {
+        if (restore) ui_backend_brightness_apply(ui_backend_brightness_get());
+        lv_obj_remove_flag(ui.panel, LV_OBJ_FLAG_HIDDEN);
+        ui.preview = false;
+    }
+    if (ui.editor) { lv_obj_delete(ui.editor); ui.editor = NULL; }
+    ui.number = NULL;
+    ui.fill = NULL;
+}
+
+enum { BRIGHT_TRACK = 308 };
+
+static void paint_brightness(void)
+{
+    lv_label_set_text_fmt(ui.number, "%d / 9", ui.draft);
+    lv_obj_set_width(ui.fill, S(BRIGHT_TRACK * ui.draft / 9));
+}
+
+static void open_brightness(void)
+{
+    lv_obj_add_flag(ui.panel, LV_OBJ_FLAG_HIDDEN);
+    ui.preview = true;
+    ui.editor = hf_panel(ui.root, 12, 524, 336, 104, ui_theme_is_dark() ? 225 : 245);
+    hf_label_unclipped(ui.editor, 14, 12, 180, UI_FONT_BODY, "屏幕亮度");
+    ui.number = hf_label_unclipped(ui.editor, 180, 12, 142, UI_FONT_BODY, "");
+    lv_obj_set_style_text_align(ui.number, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_t *track = lv_obj_create(ui.editor);
+    lv_obj_remove_style_all(track);
+    lv_obj_remove_flag(track, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(track, S(14), S(46));
+    lv_obj_set_size(track, S(BRIGHT_TRACK), S(14));
+    lv_obj_set_style_bg_color(track, hf_color(UI_C_MUTED), 0);
+    lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
+    ui.fill = lv_obj_create(track);
+    lv_obj_remove_style_all(ui.fill);
+    lv_obj_remove_flag(ui.fill, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_height(ui.fill, S(14));
+    lv_obj_set_style_bg_color(ui.fill, hf_color(UI_C_INFO), 0);
+    lv_obj_set_style_bg_opa(ui.fill, LV_OPA_COVER, 0);
+    paint_brightness();
+    hf_label_unclipped(ui.editor, 14, 72, 308, UI_FONT_META, "轻触保存　长按取消");
+}
+
+static void open_editor(void)
+{
+    if (ui.focus == BRIGHTNESS) {
+        open_brightness();
+        return;
+    }
+    ui.editor = hf_panel(ui.panel, 0, 0, 326, 458, LV_OPA_COVER);
+    hf_label_unclipped(ui.editor, 15, 16, 292, UI_FONT_TITLE, names[ui.focus]);
+    int y = 58;
+    ui.first_control = lv_obj_get_child_count(ui.editor);
+    for (int i = 0; i <= maximum(ui.focus); ++i) {
+        char buf[20];
+        lv_obj_t *row = hf_row(ui.editor, 8, y + 44*i, 308, 44);
+        lv_obj_t *option = hf_label_unclipped(row, 10, 0, 285, UI_FONT_BODY,
+                                   value_text(ui.focus, i, buf, sizeof(buf)));
+        hf_center_label(option, 10, 22);
+        hf_row_selected(row, i == ui.draft);
+    }
+    hf_label_unclipped(ui.editor, 16, 403, 290, UI_FONT_UI, "轻触保存　长按取消");
+}
+
+static void move_draft(int step)
+{
+    int old = ui.draft;
+    int next = old + (ui.focus == BRIGHTNESS ? -step : step);
+    ui.draft = LV_CLAMP(ui.focus == BRIGHTNESS ? 1 : 0, next, maximum(ui.focus));
+    if (old == ui.draft) return;
+    if (ui.focus == BRIGHTNESS) {
+        paint_brightness();
+        ui_backend_brightness_apply(ui.draft);
+    } else {
+        hf_row_selected(lv_obj_get_child(ui.editor, ui.first_control + old), false);
+        hf_row_selected(lv_obj_get_child(ui.editor, ui.first_control + ui.draft), true);
+    }
+}
+
+static void save(void)
+{
+    switch (ui.focus) {
+    case BRIGHTNESS: ui_backend_brightness_set(ui.draft); break;
+    case MODE: ui_backend_sw_mode_set(ui.draft); break;
+    case INTERVAL: ui_backend_sw_interval_set(ui.draft); break;
+    case THEME: ui_backend_theme_set(ui.draft); break;
+    }
+}
+
+bool screen_settings_key(uint32_t key)
+{
+    if (key == LV_KEY_ESC) {
+        if (!ui.editor) { screen_show(SCREEN_MAINMENU); return true; }
+        close_editor(true);
+    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
+        int step = key == LV_KEY_LEFT ? -1 : 1;
+        if (ui.editor) { move_draft(step); return true; }
+        ui.focus = LV_CLAMP(0, ui.focus + step, ITEM_COUNT - 1);
+    } else if (key == LV_KEY_ENTER) {
+        if (ui.editor) {
+            if (ui.focus == BRIGHTNESS) save();
+            close_editor(false);
+            if (ui.focus != BRIGHTNESS) save();
+        } else {
+            switch (ui.focus) {
+            case BACK: screen_show(SCREEN_MAINMENU); return true;
+            case LOW_BATTERY: ui_backend_lowbat_trip_set(!current(LOW_BATTERY)); break;
+            case SKIP_INTRO: ui_backend_no_intro_set(!current(SKIP_INTRO)); break;
+            case HIDE_OVERLAY: ui_backend_no_overlay_set(!current(HIDE_OVERLAY)); break;
+            case USB_MENU: ui.usb_menu = ui_backend_usb_menu_open(); break;
+            case FIDO: screen_show(SCREEN_FIDO); return true;
+            case FORMAT: screen_maintain_open(MAINTAIN_FORMAT); screen_show(SCREEN_MAINTAIN); return true;
+            case FACTORY: screen_maintain_open(MAINTAIN_FACTORY); screen_show(SCREEN_MAINTAIN); return true;
+            case REBOOT: screen_maintain_open(MAINTAIN_REBOOT); screen_show(SCREEN_MAINTAIN); return true;
+            default:
+                ui.draft = LV_CLAMP(ui.focus == BRIGHTNESS ? 1 : 0, current(ui.focus), maximum(ui.focus));
+                open_editor();
+                return true;
+            }
+        }
+    } else return false;
+    render_list();
+    return true;
+}
+
+static void enter(lv_event_t *e)
+{
+    (void)e;
+    lv_group_remove_all_objs(screens_group());
+    close_editor(true);
+    render_list();
 }
 
 lv_obj_t *screen_settings_create(void)
 {
-    lv_obj_t *root = ui_screen_root();
-    ui_header(root, "设备参数定值");
-
-    ui_small_text_button(root, 205, 8, 82, 32, UI_SEM_DEFAULT, "清除缓存", on_clear_cache);
-
-    make_switch(root, 49,  "低电量自动关机",        ui_backend_lowbat_trip_get(),  on_lowbat);
-    make_switch(root, 93,  "(切换时)跳过入场动画",   ui_backend_no_intro_get(),     on_no_intro);
-    make_switch(root, 136, "(切换时)不显示信息层",   ui_backend_no_overlay_get(),   on_no_overlay);
-
-    self.sw_mode = make_dropdown(root, 23, 211, 151, 175, "切换模式",
-                                 "顺序播放\n随机播放\n手动切换", ui_backend_sw_mode_get(), on_sw_mode);
-    self.sw_int  = make_dropdown(root, 195, 210, 144, 175, "自动切换间隔",
-                                 "1分钟\n3分钟\n5分钟\n10分钟\n30分钟", ui_backend_sw_interval_get(), on_sw_int);
-    // USB 模式下拉已废弃：插入时由 usb_aio_handler 弹选择屏（greeter 流程）
-    self.theme   = make_dropdown(root, 23, 292, 151, 263, "主题",
-                                 theme_options(), ui_backend_theme_get(), on_theme);
-
-
-    ui_text_button(root, 23, 513, 316, 52, UI_SEM_DANGER, "重置USB模式", on_usb_reset);
-    ui_text_button(root, 23, 574, 316, 51, UI_SEM_DEFAULT, "返回", on_back);
-
-    return root;
-}
-
-// 下拉外部变更时同步 (编辑中不打扰)
-static void sync_dd(lv_obj_t *dd, int v)
-{
-    if (!(lv_obj_get_state(dd) & LV_STATE_EDITED) && lv_dropdown_get_selected(dd) != (uint32_t)v) {
-        lv_dropdown_set_selected(dd, v);
+    ui.root = ui_screen_root_bare();
+    lv_obj_set_style_bg_opa(ui.root, LV_OPA_TRANSP, 0);
+    ui.panel = hf_panel(ui.root, 16, 90, 328, 460, ui_theme_is_dark() ? 235 : 245);
+    ui.editor = NULL;
+    for (int i = 0; i < VISIBLE; ++i) {
+        ui.row[i] = hf_row(ui.panel, 8, 12 + 44*i, 310, 44);
+        ui.name[i] = hf_label_unclipped(ui.row[i], 10, 0, 167, UI_FONT_BODY, "");
+        ui.value[i] = hf_label_unclipped(ui.row[i], 169, 0, 128, UI_FONT_UI, "");
+        lv_obj_set_style_text_align(ui.value[i], LV_TEXT_ALIGN_RIGHT, 0);
+        ui.track[i] = lv_obj_create(ui.row[i]);
+        lv_obj_remove_style_all(ui.track[i]);
+        lv_obj_remove_flag(ui.track[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(ui.track[i], S(270), S(15));
+        lv_obj_set_size(ui.track[i], S(26), S(14));
+        lv_obj_set_style_border_width(ui.track[i], S(1), 0);
+        ui.thumb[i] = lv_obj_create(ui.track[i]);
+        lv_obj_remove_style_all(ui.thumb[i]);
+        lv_obj_remove_flag(ui.thumb[i], LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_y(ui.thumb[i], S(2));
+        lv_obj_set_size(ui.thumb[i], S(8), S(8));
+        lv_obj_set_style_bg_opa(ui.thumb[i], LV_OPA_COVER, 0);
     }
+    ui.note = hf_label_unclipped(ui.panel, 16, 350, 285, UI_FONT_BODY, "");
+    lv_label_set_long_mode(ui.note, LV_LABEL_LONG_WRAP);
+    ui.count = hf_label_unclipped(ui.panel, 222, 418, 84, UI_FONT_META, "");
+    lv_obj_set_style_text_align(ui.count, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_add_event_cb(ui.root, enter, LV_EVENT_SCREEN_LOAD_START, NULL);
+    render_list();
+    return ui.root;
 }
+
 void screen_settings_tick(void)
 {
-    sync_dd(self.sw_mode, ui_backend_sw_mode_get());
-    sync_dd(self.sw_int,  ui_backend_sw_interval_get());
-    sync_dd(self.theme,   ui_backend_theme_get());
+    ui_usb_menu_t usb_menu = ui_backend_usb_menu_poll();
+    bool changed = false;
+    for (int item = BRIGHTNESS; item <= THEME; ++item)
+        if (current(item) != ui.values[item]) changed = true;
+    if (usb_menu != ui.usb_menu) {
+        ui.usb_menu = usb_menu;
+        changed = true;
+    }
+    if (changed) render_list();
 }

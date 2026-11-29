@@ -4,8 +4,8 @@
 #include "ui_metrics.h"
 
 // 字号以 360 基准书写 (与 EEZ 烘焙字号对齐)，font_get 内部套 S()。
-#define PX_LABEL_LARGE 24
-#define PX_LABEL_SMALL 14
+#define PX_LABEL_LARGE UI_FONT_TITLE
+#define PX_LABEL_SMALL UI_FONT_BODY
 #define PX_FA_LABEL    60
 
 // ---- label_large: 标题 ----
@@ -94,7 +94,7 @@ static void init_flag_base(lv_style_t *s)
     lv_style_set_pad_left(s, S(2));
     lv_style_set_pad_right(s, S(2));
     lv_style_set_radius(s, S(15));
-    lv_style_set_text_font(s, font_get(FONT_BODY, 14));
+    lv_style_set_text_font(s, font_get(FONT_BODY, UI_FONT_UI));
     // 角标一律彩色饱和底，配白字保证可读 (不随主题继承按钮文字色)。
     lv_style_set_text_color(s, lv_color_white());
 }

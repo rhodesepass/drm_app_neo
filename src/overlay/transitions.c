@@ -23,17 +23,51 @@ static void oltr_apply_palette(oltr_params_t* params){
 }
 #endif
 
-static void oltr_callback_cleanup(void* userdata,bool is_last){
-    oltr_callback_t* callback = (oltr_callback_t*)userdata;
-    log_trace("oltr_callback_cleanup");
-    if(callback->on_heap){
-        free(callback);
+static void release_callback(oltr_callback_t *callback){
+    if(callback->end_cb_userdata_on_heap) free(callback->end_cb_userdata);
+    if(callback->on_heap) free(callback);
+}
+
+typedef struct {
+    oltr_callback_t *callback;
+    uint64_t end_us;
+} transition_timing_t;
+
+static void transition_end(void *userdata, bool last){
+    transition_timing_t *timing = userdata;
+    oltr_callback_t *cb = timing->callback;
+    if(cb->end_cb) cb->end_cb(cb->end_cb_userdata, last);
+    release_callback(cb);
+    free(timing);
+}
+
+static void transition_middle(void *userdata, bool last){
+    transition_timing_t *timing = userdata;
+    oltr_callback_t *cb = timing->callback;
+    if(cb->middle_cb) cb->middle_cb(cb->middle_cb_userdata, last);
+    uint64_t now = get_us();
+    prts_timer_handle_t timer;
+    if(now >= timing->end_us ||
+       prts_timer_create(&timer, timing->end_us - now, 0, 1, transition_end, timing))
+        transition_end(timing, true);
+}
+
+static void schedule_transition_callbacks(oltr_callback_t *cb, uint64_t middle, uint64_t end){
+    transition_timing_t *timing = malloc(sizeof(*timing));
+    if(!timing){
+        if(cb->middle_cb) cb->middle_cb(cb->middle_cb_userdata, true);
+        if(cb->end_cb) cb->end_cb(cb->end_cb_userdata, true);
+        release_callback(cb);
+        return;
     }
-    log_trace("oltr_callback_cleanup: done");
+    *timing = (transition_timing_t){cb, get_us() + end};
+    prts_timer_handle_t timer;
+    if(prts_timer_create(&timer, middle, 0, 1, transition_middle, timing))
+        transition_middle(timing, true);
 }
 
 // 渐变过渡，准备完成后无耗时操作，不需要使用worker。
-void overlay_transition_fade(overlay_t* overlay,oltr_callback_t* callback,oltr_params_t* params){
+static void draw_fade(overlay_t* overlay, oltr_params_t* params){
     fbdraw_fb_t fbsrc,fbdst;
     fbdraw_rect_t src_rect,dst_rect;
 
@@ -96,18 +130,17 @@ void overlay_transition_fade(overlay_t* overlay,oltr_callback_t* callback,oltr_p
         2 * params->duration
     );
 
-    prts_timer_handle_t middle_cb_handler;
-    prts_timer_create(&middle_cb_handler,params->duration,0,1,callback->middle_cb,callback->middle_cb_userdata);
-    
-    prts_timer_handle_t end_cb_handler;
-    prts_timer_create(&end_cb_handler,3 * params->duration,0,1,callback->end_cb,callback->end_cb_userdata);
-    
-    prts_timer_handle_t callback_cleanup_handler;
-    prts_timer_create(&callback_cleanup_handler,3 * params->duration + 500 * 1000,0,1,oltr_callback_cleanup,callback);
+}
+
+void overlay_transition_fade(overlay_t* overlay,oltr_callback_t* callback,oltr_params_t* params){
+    pthread_mutex_lock(&overlay->foreground_lock);
+    if(!overlay->ui_owned) draw_fade(overlay, params);
+    pthread_mutex_unlock(&overlay->foreground_lock);
+    schedule_transition_callbacks(callback, params->duration, 3ULL * params->duration);
 }
 
 // 贝塞尔函数移动过渡。 不需要使用worker
-void overlay_transition_move(overlay_t* overlay,oltr_callback_t* callback,oltr_params_t* params){
+static void draw_move(overlay_t* overlay, oltr_params_t* params){
     fbdraw_fb_t fbsrc,fbdst;
     fbdraw_rect_t src_rect,dst_rect;
 
@@ -169,15 +202,13 @@ void overlay_transition_move(overlay_t* overlay,oltr_callback_t* callback,oltr_p
         2 * params->duration
     );
 
-    prts_timer_handle_t middle_cb_handler;
-    prts_timer_create(&middle_cb_handler,params->duration,0,1,callback->middle_cb,callback->middle_cb_userdata);
-    
-    prts_timer_handle_t end_cb_handler;
-    prts_timer_create(&end_cb_handler,3 * params->duration,0,1,callback->end_cb,callback->end_cb_userdata);
+}
 
-    prts_timer_handle_t callback_cleanup_handler;
-    prts_timer_create(&callback_cleanup_handler,3 * params->duration + 500 * 1000,0,1,oltr_callback_cleanup,callback);
-
+void overlay_transition_move(overlay_t* overlay,oltr_callback_t* callback,oltr_params_t* params){
+    pthread_mutex_lock(&overlay->foreground_lock);
+    if(!overlay->ui_owned) draw_move(overlay, params);
+    pthread_mutex_unlock(&overlay->foreground_lock);
+    schedule_transition_callbacks(callback, params->duration, 3ULL * params->duration);
 }
 
 typedef struct {
@@ -197,6 +228,7 @@ typedef struct {
     int* bezeir_values;
 
     bool middle_cb_called;
+    unsigned foreground_generation;
     oltr_callback_t* callback;
 
 } swipe_worker_data_t;
@@ -213,9 +245,8 @@ static void swipe_cleanup(swipe_worker_data_t* data){
     free(data->bezeir_values);
     data->bezeir_values = NULL;
     data->overlay->overlay_timer_handle = 0;
-    if(data->callback->on_heap){
-        free(data->callback);
-    }
+    release_callback(data->callback);
+    data->callback = NULL;
     return;
 }
 
@@ -224,6 +255,7 @@ static void swipe_cleanup(swipe_worker_data_t* data){
 // 先计算这次要画哪些东西，然后绘制，最后交换buffer。
 static void swipe_worker(void *userdata,int skipped_frames){
     swipe_worker_data_t* data = (swipe_worker_data_t*)userdata;
+    if(!data->callback) return;
     // log_trace("swipe_worker: skipped_frames=%d,curr_frame=%d,total_frames=%d", skipped_frames, data->curr_frame, data->total_frames);
     
     // 是否要求我们退出
@@ -319,7 +351,9 @@ static void swipe_worker(void *userdata,int skipped_frames){
     fbdst.height = OVERLAY_HEIGHT;
     fbdst.fmt = FBDRAW_OVERLAY_FMT;
 
-    if(draw_state == SWIPE_DRAW_CONTENT){
+    bool visible = !data->overlay->ui_owned &&
+                   data->foreground_generation == data->overlay->foreground_generation;
+    if(visible && draw_state == SWIPE_DRAW_CONTENT){
         // 填充颜色
         dst_rect.x = draw_start_x;
         dst_rect.y = 0;
@@ -342,9 +376,10 @@ static void swipe_worker(void *userdata,int skipped_frames){
         dst_rect.y = data->image_start_y;
         dst_rect.w = draw_image_w;
         dst_rect.h = OVERLAY_HEIGHT;
-        fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
+        if(draw_image_w && fbsrc.vaddr)
+            fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
     }
-    else if(draw_state == SWIPE_DRAW_CLEAR){
+    else if(visible && draw_state == SWIPE_DRAW_CLEAR){
         // 填充颜色
         dst_rect.x = draw_start_x;
         dst_rect.y = 0;
@@ -356,7 +391,7 @@ static void swipe_worker(void *userdata,int skipped_frames){
     data->curr_frame ++;
     if(data->curr_frame >= data->total_frames){
         // 单 buffer：结束后把图层泊回屏外，让后续过渡的直绘阶段不可见
-        drm_warpper_set_layer_coord(data->overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 0, OVERLAY_HEIGHT);
+        if(visible) drm_warpper_set_layer_coord(data->overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 0, OVERLAY_HEIGHT);
         if(data->callback->end_cb){
             data->callback->end_cb(data->callback->end_cb_userdata, true);
         }
@@ -374,7 +409,16 @@ static void swipe_timer_cb(void *userdata,bool is_last){
 
 // 类似drm_app的过渡效果，但是使用贝塞尔，需要使用worker。
 void overlay_transition_swipe(overlay_t* overlay,oltr_callback_t* callback,oltr_params_t* params){
-
+    unsigned frames = params->duration / OVERLAY_ANIMATION_STEP_TIME;
+    uint64_t stage = (uint64_t)(frames ? frames : 1) * OVERLAY_ANIMATION_STEP_TIME;
+    uint64_t middle = params->duration + stage;
+    uint64_t end = params->duration + 3 * stage - OVERLAY_ANIMATION_STEP_TIME;
+    pthread_mutex_lock(&overlay->foreground_lock);
+    if(overlay->ui_owned || params->duration < OVERLAY_ANIMATION_STEP_TIME){
+        pthread_mutex_unlock(&overlay->foreground_lock);
+        schedule_transition_callbacks(callback, middle, end);
+        return;
+    }
     drm_warpper_set_layer_alpha(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 0);
     drm_warpper_flush_layer(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY);
 
@@ -393,7 +437,8 @@ void overlay_transition_swipe(overlay_t* overlay,oltr_callback_t* callback,oltr_
     swipe_worker_data.overlay = overlay;
     swipe_worker_data.curr_frame = 0;
     swipe_worker_data.frames_per_stage = params->duration / OVERLAY_ANIMATION_STEP_TIME;
-    swipe_worker_data.total_frames = 3 * params->duration / OVERLAY_ANIMATION_STEP_TIME;
+    swipe_worker_data.total_frames = 3 * swipe_worker_data.frames_per_stage;
+    swipe_worker_data.foreground_generation = overlay->foreground_generation;
     swipe_worker_data.middle_cb_called = false;
     swipe_worker_data.callback = callback;
     swipe_worker_data.params = params;
@@ -404,6 +449,8 @@ void overlay_transition_swipe(overlay_t* overlay,oltr_callback_t* callback,oltr_
     swipe_worker_data.bezeir_values = malloc(swipe_worker_data.frames_per_stage * sizeof(int));
     if(swipe_worker_data.bezeir_values == NULL){
         log_error("malloc failed??");
+        pthread_mutex_unlock(&overlay->foreground_lock);
+        schedule_transition_callbacks(callback, middle, end);
         return;
     }
 
@@ -430,7 +477,7 @@ void overlay_transition_swipe(overlay_t* overlay,oltr_callback_t* callback,oltr_
 
     // 不在定时器回调用is_last处理资源回收的原因是，worker和定时器回调是两个线程
     // 如果worker在运行的时候你free了它的内存，就会直接UAF。
-    prts_timer_create(
+    int rc = prts_timer_create(
         &overlay->overlay_timer_handle,
         params->duration,
         OVERLAY_ANIMATION_STEP_TIME,
@@ -438,7 +485,12 @@ void overlay_transition_swipe(overlay_t* overlay,oltr_callback_t* callback,oltr_
         swipe_timer_cb,
         &swipe_worker_data
     );
-
+    if(rc){
+        free(swipe_worker_data.bezeir_values);
+        swipe_worker_data.callback = NULL;
+    }
+    pthread_mutex_unlock(&overlay->foreground_lock);
+    if(rc) schedule_transition_callbacks(callback, middle, end);
 }
 
 void overlay_transition_load_image(oltr_params_t* params){

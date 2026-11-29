@@ -21,6 +21,7 @@
 //   EPASS_AUTOKEY="<ms>:<key>[,...]"            到点注入按键(left/right/enter/esc/end)
 //
 #include "driver/drm_warpper.h"
+#include "driver/drm_warpper_control.h"
 #include "utils/log.h"
 #include "utils/compat.h"
 #include "config.h"
@@ -89,6 +90,9 @@ static sdl_layer_t s_layers[SDL_LAYER_MAX];
 // 串行化"合成线程读挂载 buffer"与"free_buffer 释放该内存"：设备上 free 的是
 // dumb buffer 而扫描走硬件不读 vaddr，PC 上合成线程要 memcpy，必须互斥
 static pthread_mutex_t s_mount_mtx = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { int x, y, alpha; } sdl_pose_t;
+static sdl_pose_t s_presented[SDL_LAYER_MAX];
+static bool s_present_ok;
 
 static SDL_Window* s_win;
 static SDL_Renderer* s_ren;
@@ -160,11 +164,11 @@ static uint32_t layer_sdl_format(drm_warpper_layer_mode_t mode){
 
 // C8 索引 buffer 按当前软表展开进 staging 后上传。每帧重展开——
 // 换表立即作用于在屏内容,与硬件行为一致
-static void layer_upload_c8(sdl_layer_t* l, const uint8_t* src, int pitch){
+static int layer_upload_c8(sdl_layer_t* l, const uint8_t* src, int pitch){
     soft_pal_ensure_default();
     if(!l->c8_staging){
         l->c8_staging = malloc((size_t)l->tex_w * l->tex_h * 4);
-        if(!l->c8_staging) return;
+        if(!l->c8_staging) return -1;
     }
     for(int y = 0; y < l->tex_h; y++){
         const uint8_t* srow = src + (size_t)y * pitch;
@@ -172,7 +176,7 @@ static void layer_upload_c8(sdl_layer_t* l, const uint8_t* src, int pitch){
         for(int x = 0; x < l->tex_w; x++)
             drow[x] = s_soft_pal[srow[x]];
     }
-    SDL_UpdateTexture(l->tex, NULL, l->c8_staging, l->tex_w * 4);
+    return SDL_UpdateTexture(l->tex, NULL, l->c8_staging, l->tex_w * 4);
 }
 
 static void layer_ensure_texture(sdl_layer_t* l, int w, int h){
@@ -213,13 +217,16 @@ static void layer_flip_upload(int layer_id, uint32_t fb_id){
 }
 
 static void compose_frame(drm_warpper_t* drm_warpper){
+    drm_warpper_fence_t *fences[SDL_LAYER_MAX] = {0};
+    sdl_pose_t presented[SDL_LAYER_MAX];
+    int result = 0;
     // 1) 消费各层 display_queue
     for(int i = 0; i < SDL_LAYER_MAX; i++){
         layer_t* lq = &drm_warpper->layer[i];
         if(!lq->used) continue;
 
         drm_warpper_queue_item_t* item;
-        while(spsc_bq_try_pop(&lq->display_queue, (void**)&item) == 0){
+        while(!fences[i] && spsc_bq_try_pop(&lq->display_queue, (void**)&item) == 0){
             switch(item->type){
             case DRM_WARPPER_ITEM_FLIP_FB:
                 layer_flip_upload(i, item->fb_id);
@@ -235,7 +242,15 @@ static void compose_frame(drm_warpper_t* drm_warpper){
                 s_layers[i].alpha = item->alpha;
                 if(item->on_heap) free(item);
                 break;
+            case DRM_WARPPER_ITEM_SET_POSE:
+                s_layers[i].x = item->x;
+                s_layers[i].y = item->y;
+                s_layers[i].alpha = item->alpha;
+                fences[i] = item->userdata;
+                if(item->on_heap) free(item);
+                break;
             case DRM_WARPPER_ITEM_FENCE:
+                fences[i] = item->userdata;
                 if(item->on_heap) free(item);
                 break;
             }
@@ -246,30 +261,37 @@ static void compose_frame(drm_warpper_t* drm_warpper){
     pthread_mutex_lock(&s_mount_mtx);
     for(int i = 0; i < SDL_LAYER_MAX; i++){
         sdl_layer_t* l = &s_layers[i];
-        if(!l->inited || !l->mounted_vaddr) continue;
+        if(!l->inited || !l->mounted_vaddr || !l->alpha) continue;
         layer_ensure_texture(l, l->width, l->height);
-        if(!l->tex) continue;
-        if(l->mode == DRM_WARPPER_LAYER_MODE_C8)
-            layer_upload_c8(l, l->mounted_vaddr, l->mounted_pitch);
-        else
-            SDL_UpdateTexture(l->tex, NULL, l->mounted_vaddr, l->mounted_pitch);
+        if(!l->tex) { result = -1; continue; }
+        int ret = l->mode == DRM_WARPPER_LAYER_MODE_C8 ?
+                  layer_upload_c8(l, l->mounted_vaddr, l->mounted_pitch) :
+                  SDL_UpdateTexture(l->tex, NULL, l->mounted_vaddr, l->mounted_pitch);
+        if(ret < 0) result = ret;
     }
     pthread_mutex_unlock(&s_mount_mtx);
 
     // 3) 自下而上合成（layer 0=video 最底，2=UI 最顶，同 DEBE）
     SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
-    SDL_RenderClear(s_ren);
+    if(SDL_RenderClear(s_ren) < 0) result = -1;
     for(int i = 0; i < SDL_LAYER_MAX; i++){
         sdl_layer_t* l = &s_layers[i];
-        if(!l->inited || !l->enabled || !l->tex) continue;
+        presented[i] = (sdl_pose_t){l->x, l->y, l->inited && l->enabled && l->tex ? l->alpha : 0};
+        if(!presented[i].alpha) continue;
         SDL_Rect src = { 0, 0, l->src_w > 0 ? l->src_w : l->tex_w,
                                l->src_h > 0 ? l->src_h : l->tex_h };
-        SDL_Rect dst = { l->x, l->y, l->dst_w > 0 ? l->dst_w : src.w,
+        SDL_Rect dst = { presented[i].x, presented[i].y, l->dst_w > 0 ? l->dst_w : src.w,
                                      l->dst_h > 0 ? l->dst_h : src.h };
-        SDL_SetTextureAlphaMod(l->tex, l->alpha);
-        SDL_RenderCopy(s_ren, l->tex, &src, &dst);
+        if(SDL_SetTextureAlphaMod(l->tex, presented[i].alpha) < 0 ||
+           SDL_RenderCopy(s_ren, l->tex, &src, &dst) < 0) result = -1;
     }
     SDL_RenderPresent(s_ren);
+    pthread_mutex_lock(&s_mount_mtx);
+    s_present_ok = result == 0;
+    memcpy(s_presented, presented, sizeof(presented));
+    pthread_mutex_unlock(&s_mount_mtx);
+    for (int i = 0; i < SDL_LAYER_MAX; ++i)
+        drm_warpper_fence_signal(fences[i], result);
 }
 
 static uint32_t map_sdl_key(SDL_Keycode k){
@@ -512,6 +534,7 @@ static void* sdl_display_thread(void* arg){
 // ---------------------------------------------------------------------------
 
 int drm_warpper_init(drm_warpper_t *drm_warpper){
+    s_present_ok = false;
     memset(drm_warpper, 0, sizeof(*drm_warpper));
     memset(s_layers, 0, sizeof(s_layers));
     memset(s_fbs, 0, sizeof(s_fbs));
@@ -539,6 +562,7 @@ int drm_warpper_init(drm_warpper_t *drm_warpper){
 }
 
 int drm_warpper_destroy(drm_warpper_t *drm_warpper){
+    drm_warpper_close_display_queues(drm_warpper);
     atomic_store(&s_thread_running, 0);
     pthread_join(s_thread, NULL);
     for(int i = 0; i < SDL_LAYER_MAX; i++){
@@ -573,6 +597,7 @@ int drm_warpper_destroy_layer(drm_warpper_t *drm_warpper,int layer_id){
     if(layer_id < 0 || layer_id >= SDL_LAYER_MAX) return -1;
     layer_t* lq = &drm_warpper->layer[layer_id];
     if(!lq->used) return 0;
+    drm_warpper_cancel_controls(&lq->display_queue);
     spsc_bq_destroy(&lq->display_queue);
     spsc_bq_destroy(&lq->free_queue);
     lq->used = false;
@@ -744,10 +769,29 @@ int drm_warpper_set_layer_alpha(drm_warpper_t *drm_warpper,int layer_id,int alph
     return drm_warpper_enqueue_display_item(drm_warpper, layer_id, item);
 }
 
-int drm_warpper_flush_layer(drm_warpper_t *drm_warpper,int layer_id){
-    (void)drm_warpper;
-    (void)layer_id;
+int drm_warpper_set_layer_pose(drm_warpper_t *w, int layer_id, int x, int y, int alpha, bool wait){
+    if (layer_id != DRM_WARPPER_LAYER_OVERLAY && alpha != 255) return -EINVAL;
+    return drm_warpper_submit_control(w, layer_id, DRM_WARPPER_ITEM_SET_POSE,
+                                     x, y, alpha, wait, atomic_load(&s_thread_running), s_thread);
+}
+
+int drm_warpper_get_layer_pose(drm_warpper_t *w, int layer_id, int *x, int *y, int *alpha){
+    if (!w || !x || !y || !alpha || layer_id < 0 || layer_id >= SDL_LAYER_MAX || !w->layer[layer_id].used)
+        return -EINVAL;
+    pthread_mutex_lock(&s_mount_mtx);
+    sdl_pose_t pose = s_presented[layer_id];
+    bool ok = s_present_ok;
+    pthread_mutex_unlock(&s_mount_mtx);
+    if (!ok) return -EIO;
+    *x = pose.x;
+    *y = pose.y;
+    *alpha = pose.alpha;
     return 0;
+}
+
+int drm_warpper_flush_layer(drm_warpper_t *w,int layer_id){
+    return drm_warpper_submit_control(w, layer_id, DRM_WARPPER_ITEM_FENCE,
+                                     0, 0, 255, true, atomic_load(&s_thread_running), s_thread);
 }
 
 int drm_warpper_set_palette(drm_warpper_t *drm_warpper,const uint32_t pal[256]){

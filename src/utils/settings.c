@@ -16,7 +16,11 @@ void log_settings(settings_t *settings){
     log_info("ctrl.no_overlay: %d", settings->ctrl_word.no_overlay_block);
 }
 
-static void set_brightness(int brightness){
+void settings_set_brightness(int brightness){
+#ifdef EPASS_PC_TARGET
+    (void)brightness;
+    return;
+#endif
     FILE *f = fopen(SETTINGS_BRIGHTNESS_PATH, "w");
     if (f) {
         fprintf(f, "%d\n", brightness);
@@ -89,7 +93,7 @@ void settings_init(settings_t *settings){
         }
         else{
             fclose(f);
-            set_brightness(settings->brightness);
+            settings_set_brightness(settings->brightness);
             // usb_mode 已废弃：USB 由 usb_aio_handler 的 greeter 流程接管，开机不再拉 usbctl
             // log_settings(settings);
             pthread_mutex_init(&settings->mtx, NULL);
@@ -128,7 +132,7 @@ void settings_unlock(settings_t *settings){
 
 void settings_update(settings_t *settings){
     settings_save(settings);
-    set_brightness(settings->brightness);
+    settings_set_brightness(settings->brightness);
 }
 
 

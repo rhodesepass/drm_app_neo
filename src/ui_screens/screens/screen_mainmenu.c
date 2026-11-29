@@ -1,154 +1,159 @@
 #include "screen_mainmenu.h"
-
-#include <string.h>
-
 #include "screen_common.h"
 #include "screen_manager.h"
-#include "styles.h"
-#include "ui_backend.h"
+#include "handoff.h"
 #include "ui_metrics.h"
-#include "ui/font_registry.h"
-#include "utils/log.h"
-#include "icons.h"
+#include "ui_screens/row_cache.h"
 
-#define PX_BTN_ICON 55
+static const struct { const char *name, *title, *detail; screen_id_t page; } entries[] = {
+    {"干员", "选择展示内容", "浏览与切换设备中的干员。", SCREEN_OPLIST},
+    {"扩列图", "个人展示", "查看用于个人展示的扩列图。", SCREEN_DISPLAYIMG},
+    {"应用", "应用入口", "进入设备应用列表。", SCREEN_APPLIST},
+    {"文件", "本地文件", "浏览设备存储中的文件。", SCREEN_FILEMANAGER},
+    {"设置", "设备偏好", "调节亮度、播放方式与主题。", SCREEN_SETTINGS},
+    {"设备", "设备信息", "查看存储、电源与系统信息。", SCREEN_SYSINFO},
+    {"关于", "开源自由硬件", "电子通行证 next 播放程序。", SCREEN_ABOUT},
+};
+enum { COUNT = sizeof(entries) / sizeof(entries[0]) };
+static int current;
+static hf_menu_item_t items[COUNT];
+static lv_obj_t *window, *track, *title, *detail, *counter;
+static int32_t focus_y;
+enum { FOCUS_BORDER = 2 };
 
-// 本屏私有状态：只存"之后还要访问"的少数控件。
-static struct {
-    lv_obj_t *brightness;
-    lv_obj_t *version;
-    bool      suppress_evt;
-} self;
-
-// ---- 事件回调 (即原来的 actions，就地 static) ----
-static void on_oplist(lv_event_t *e)   { (void)e; screen_show(SCREEN_OPLIST); }
-static void on_dispimg(lv_event_t *e)  { (void)e; screen_show(SCREEN_DISPLAYIMG); }
-static void on_apps(lv_event_t *e)     { (void)e; screen_show(SCREEN_APPLIST); }
-static void on_files(lv_event_t *e)    { (void)e; screen_show(SCREEN_FILEMANAGER); }
-static void on_settings(lv_event_t *e) { (void)e; screen_show(SCREEN_SETTINGS); }
-static void on_sysinfo(lv_event_t *e)  { (void)e; screen_show(SCREEN_SYSINFO); }
-static void on_restart(lv_event_t *e)  { (void)e; ui_hook_restart(); }
-static void on_shutdown(lv_event_t *e) { (void)e; ui_hook_shutdown_request(); }
-
-static void on_brightness(lv_event_t *e)
+static lv_obj_t *container(lv_obj_t *parent, int x, int y, int w, int h)
 {
-    if (self.suppress_evt) return;
-    ui_backend_brightness_set(lv_slider_get_value(lv_event_get_target(e)));
+    lv_obj_t *obj = lv_obj_create(parent);
+    lv_obj_remove_style_all(obj);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(obj, S(x), S(y));
+    lv_obj_set_size(obj, S(w), S(h));
+    return obj;
 }
 
-// 设备上按键 1 在上、2 在下，但 1->LV_KEY_LEFT(减)、2->LV_KEY_RIGHT(加)，
-// 用起来反手。这里在 slider 处理前拦截并翻转方向：上键(1)加、下键(2)减。
-// slider 自带的 LV_EVENT_KEY 处理不理会 bar 的 reversed 标志，所以只能自己接管。
-static void on_brightness_key(lv_event_t *e)
+static void move_track(void *obj, int32_t y) { lv_obj_set_y(obj, y); }
+
+static lv_area_t focus_area(lv_obj_t *obj, int y)
 {
-    lv_obj_t *s   = lv_event_get_target(e);
-    uint32_t  key = lv_event_get_key(e);
-    int32_t   v   = lv_slider_get_value(s);
-
-    if (key == LV_KEY_LEFT || key == LV_KEY_DOWN)       v += 1;
-    else if (key == LV_KEY_RIGHT || key == LV_KEY_UP)   v -= 1;
-    else return;
-
-    lv_slider_set_value(s, v, LV_ANIM_ON);
-    lv_obj_send_event(s, LV_EVENT_VALUE_CHANGED, NULL);
-    lv_event_stop_processing(e); // 阻止 slider 默认(未翻转)的按键处理
+    lv_area_t area;
+    lv_obj_get_coords(obj, &area);
+    area.y1 += y;
+    area.y2 = area.y1 + S(UI_MENU_ROW_HEIGHT) - 1;
+    return area;
 }
 
-static void grid_btn(lv_obj_t *parent, int x, int y,
-                     const char *icon, const char *text, lv_event_cb_t cb)
+static void invalidate_edges(lv_obj_t *obj, int y)
 {
-    lv_obj_t *o = lv_button_create(parent);
-    lv_obj_set_pos(o, S(x), S(y));
-    lv_obj_set_size(o, S(95), S(110));
-    lv_obj_add_event_cb(o, cb, LV_EVENT_PRESSED, NULL);
-    add_style_main_btn(o);
+    lv_area_t a = focus_area(obj, y);
+    const int inset = S(FOCUS_BORDER) - 1;
+    const lv_area_t edges[] = {
+        {a.x1, a.y1, a.x2, a.y1 + inset}, {a.x1, a.y2 - inset, a.x2, a.y2},
+        {a.x1, a.y1 + inset + 1, a.x1 + inset, a.y2 - inset - 1},
+        {a.x2 - inset, a.y1 + inset + 1, a.x2, a.y2 - inset - 1},
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); ++i)
+        lv_obj_invalidate_area(obj, &edges[i]);
+}
 
-    lv_obj_t *ic = lv_label_create(o);
-    lv_obj_set_style_text_font(ic, font_get(FONT_ICON, PX_BTN_ICON), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_align(ic, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
-#if defined(USE_720_1280_SCREEN)
-    lv_obj_set_y(ic, S(10));
-#else if defined(USE_360_640_SCREEN)
-    lv_obj_set_y(ic, S(5));
-#endif
-    lv_label_set_text(ic, icon);
+static void move_focus(void *obj, int32_t y)
+{
+    if (obj != window || focus_y == y) return;
+    invalidate_edges(obj, focus_y);
+    focus_y = y;
+    invalidate_edges(obj, focus_y);
+}
 
-    lv_obj_t *lbl = lv_label_create(o);
-    add_style_label_large(lbl);
-    lv_obj_set_style_align(lbl, LV_ALIGN_BOTTOM_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
-#ifdef USE_720_1280_SCREEN
-    lv_obj_set_y(lbl, S(0));
-#else if defined(USE_360_640_SCREEN)
-    lv_obj_set_y(lbl, S(5));
-#endif
-    lv_label_set_text(lbl, text);
+static void draw_focus(lv_event_t *event)
+{
+    if (menu_row_cache_draws_focus(lv_event_get_target_obj(event))) return;
+    lv_draw_rect_dsc_t border;
+    lv_draw_rect_dsc_init(&border);
+    border.bg_opa = LV_OPA_TRANSP;
+    border.border_width = S(FOCUS_BORDER);
+    border.border_color = ui_color(ui_theme_is_dark() ? UI_C_ACCENT : UI_C_TEXT);
+    lv_area_t area = focus_area(lv_event_get_target_obj(event), focus_y);
+    lv_draw_rect(lv_event_get_layer(event), &border, &area);
+}
+
+static void slide(lv_obj_t *obj, lv_anim_exec_xcb_t move, int from, int y, unsigned ms)
+{
+    lv_anim_delete(obj, move);
+    if (ms && from != y) {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, obj);
+        lv_anim_set_exec_cb(&a, move);
+        lv_anim_set_values(&a, from, y);
+        lv_anim_set_duration(&a, ms);
+        lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+        lv_anim_start(&a);
+    } else move(obj, y);
+}
+
+static void select_entry(int index, bool animate)
+{
+    menu_row_cache_selection_changed(current, index);
+    current = index;
+    int top = LV_CLAMP(0, index - 2, COUNT - 5);
+    int y = -S(UI_MENU_ROW_STEP * top);
+    slide(track, move_track, lv_obj_get_y(track), y, animate ? 160 : 0);
+    slide(window, move_focus, focus_y, S((index - top) * UI_MENU_ROW_STEP), animate ? 120 : 0);
+    for (int i = 0; i < COUNT; ++i)
+        hf_menu_item_select(&items[i], i == index);
+    lv_label_set_text(title, entries[index].title);
+    lv_label_set_text(detail, entries[index].detail);
+    lv_label_set_text_fmt(counter, "%02d / %02d", index + 1, COUNT);
 }
 
 lv_obj_t *screen_mainmenu_create(void)
 {
-    memset(&self, 0, sizeof(self));
-
     lv_obj_t *root = ui_screen_root();
-    ui_header(root, "主菜单");
-
-    // 六宫格 (列 25/130/235，行 50/170，按钮 95x110，间距 10)
-    grid_btn(root,  25,  50, UI_ICON_USER,          "干员",   on_oplist);
-    grid_btn(root, 130,  50, UI_ICON_IMAGES,        "扩列图", on_dispimg);
-    grid_btn(root, 235,  50, UI_ICON_BOX_ARCHIVE,   "应用",   on_apps);
-    grid_btn(root,  25, 170, UI_ICON_FILE,          "文件",   on_files);
-    grid_btn(root, 130, 170, UI_ICON_GEAR,          "设置",   on_settings);
-    grid_btn(root, 235, 170, UI_ICON_MOBILE_SCREEN, "设备",   on_sysinfo);
-
-    // 亮度：图标 + 滑条
-    {
-        lv_obj_t *ic = lv_label_create(root);
-        lv_obj_set_style_text_font(ic, font_get(FONT_ICON, 28), LV_PART_MAIN | LV_STATE_DEFAULT);
-        lv_obj_set_pos(ic, S(25), S(290));
-        lv_label_set_text(ic, UI_ICON_SUN);
+    hf_logo(root, 168, 8, 180);
+    window = container(root, UI_MENU_X, UI_TOUCH_TOP, UI_MENU_WIDTH, 4 * UI_MENU_ROW_STEP + UI_MENU_ROW_HEIGHT);
+    focus_y = 0;
+    lv_obj_add_event_cb(window, draw_focus, LV_EVENT_DRAW_POST, NULL);
+    track = container(window, 0, 0, UI_MENU_WIDTH, COUNT * UI_MENU_ROW_STEP);
+    lv_obj_t *rows[COUNT];
+    for (int i = 0; i < COUNT; ++i) {
+        hf_menu_item_create(&items[i], track, 0, entries[i].name);
+        hf_menu_item_place(&items[i], i * UI_MENU_ROW_STEP, i + 1);
+        lv_obj_set_style_outline_width(items[i].row, 0, LV_STATE_CHECKED);
+        rows[i] = items[i].row;
     }
-    self.brightness = lv_slider_create(root);
-    lv_obj_set_pos(self.brightness, S(60), S(300));
-    lv_obj_set_size(self.brightness, S(270), S(10));
-    lv_slider_set_range(self.brightness, 1, 9);
-    lv_obj_add_event_cb(self.brightness, on_brightness, LV_EVENT_VALUE_CHANGED, NULL);
-    lv_obj_add_event_cb(self.brightness, on_brightness_key,
-                        LV_EVENT_KEY | LV_EVENT_PREPROCESS, NULL);
-
-    // 重启 / 关机 (各 150x50，左右 margin 25 对称，间距 10)
-    {
-        lv_obj_t *b = ui_text_button(root, 25, 325, 150, 50, UI_SEM_DEFAULT, "重启程序", on_restart);
-        add_style_main_small_btn(b);
-        lv_obj_t *b2 = ui_text_button(root, 185, 325, 150, 50, UI_SEM_DEFAULT, "关机", on_shutdown);
-        add_style_main_small_btn(b2);
-    }
-
-    // 版本号 (tick 更新，接在版权第一行后) + 版权信息
-    self.version = lv_label_create(root);
-    lv_obj_set_pos(self.version, S(160), S(385));
-    add_style_label_small(self.version);
-    lv_label_set_text(self.version, "");
-    {
-        lv_obj_t *o = lv_label_create(root);
-        lv_obj_set_pos(o, S(25), S(385));
-        add_style_label_small(o);
-        lv_label_set_text(o,
-            "电子通行证播放程序\n罗德岛工程部 白银 <inapp@iccmc.cc> Et al.2026 \n"
-            "本项目是开源的自由硬件.不带任何形式的保证.\n github.com/rhodesepass");
-    }
-
+    lv_obj_t *brief = hf_panel(root, 152, 392, 196, 122, 224);
+    title = hf_label_unclipped(brief, 15, 10, 162, UI_FONT_HEAD, "");
+    detail = hf_label_unclipped(brief, 15, 43, 162, UI_FONT_BODY, "");
+    counter = hf_label_unclipped(brief, 15, 95, 162, UI_FONT_META, "");
+    lv_obj_set_style_text_align(counter, LV_TEXT_ALIGN_RIGHT, 0);
+    menu_row_cache_bind(root, window, track, rows, COUNT, &current, &focus_y,
+                        S(FOCUS_BORDER), ui_color(ui_theme_is_dark() ? UI_C_ACCENT : UI_C_TEXT));
+    select_entry(current, false);
     return root;
 }
 
-void screen_mainmenu_tick(void)
+bool screen_mainmenu_key(uint32_t key)
 {
-    const char *v = ui_backend_version();
-    if (strcmp(v, lv_label_get_text(self.version)) != 0) {
-        lv_label_set_text(self.version, v);
-    }
-    int32_t b = ui_backend_brightness_get();
-    if (b != lv_slider_get_value(self.brightness)) {
-        self.suppress_evt = true;
-        lv_slider_set_value(self.brightness, b, LV_ANIM_ON);
-        self.suppress_evt = false;
-    }
+    if (key == LV_KEY_LEFT && current > 0) select_entry(current - 1, true);
+    if (key == LV_KEY_RIGHT && current + 1 < COUNT) select_entry(current + 1, true);
+    if (key == LV_KEY_ENTER) screen_show(entries[current].page);
+    if (key == LV_KEY_ESC) screen_show(SCREEN_SPINNER);
+    return true;
+}
+
+lv_obj_t *screen_about_create(void)
+{
+    lv_obj_t *root = ui_screen_root();
+    lv_obj_t *panel = hf_panel(root, 16, 148, 328, 344, 240);
+    hf_logo(panel, 20, 12, 150);
+    hf_label(panel, 20, 88, 286, UI_FONT_TITLE, "电子通行证播放程序");
+    hf_label(panel, 20, 126, 286, UI_FONT_BODY, "ePass Contributers (c) 2026");
+    lv_obj_t *link = hf_label(panel, 20, 156, 286, UI_FONT_BODY, "github.com/rhodesepass");
+    lv_obj_set_style_text_color(link, ui_color(UI_C_INFO), 0);
+    lv_obj_t *statement = hf_label(panel, 20, 184, 286, UI_FONT_BODY,
+        "本项目是开源的自由硬件项目，按“原样”提供。作者不从本项目获取利润，不提供任何保证，亦不对使用本项目产生的后果承担责任。");
+    lv_obj_set_style_text_line_space(statement, S(2), 0);
+    lv_obj_t *back = hf_row(panel, 20, 284, 286, 44);
+    hf_row_selected(back, true);
+    hf_center_label(hf_label(back, 12, 0, 250, UI_FONT_UI, "返回主菜单"), 12, 22);
+    return root;
 }

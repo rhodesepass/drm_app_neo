@@ -1,4 +1,5 @@
 #include "apps.h"
+#include "app_leave.h"
 #include "utils/log.h"
 #include "utils/timer.h"
 #include "utils/compat.h"
@@ -6,6 +7,7 @@
 #include <apps/extmap.h>
 #include <config.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <ui_screens/ui_services.h>
 #include <utils/misc.h>
@@ -14,6 +16,7 @@
 // #ifdef _WIN32 分支。这两块只在设备侧重要。
 #ifndef _WIN32
 #include <signal.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "apps/ipc_server.h"
@@ -22,19 +25,16 @@
 static void apps_bg_app_check_timer_cb(void *userdata, bool is_last) {
     apps_t *apps = (apps_t *)userdata;
 #ifndef _WIN32
+    if (pthread_mutex_trylock(&apps->scan_lock)) return;
     for (int i = 0; i < apps->app_count; i++) {
-        if (apps->apps[i].type == APP_TYPE_BACKGROUND) {
-        if (apps->apps[i].pid != -1) {
-            // if pid still alive
-            if (kill(apps->apps[i].pid, 0) == 0) {
-            continue;
-            } else {
-            // pid is not alive
-            apps->apps[i].pid = -1;
-            }
-        }
-        }
+        app_entry_t *app = &apps->apps[i];
+        int pid = atomic_load(&app->pid);
+        if (app->type != APP_TYPE_BACKGROUND || pid < 1) continue;
+        waitpid(pid, NULL, WNOHANG);
+        if (kill(-pid, 0) < 0 && errno == ESRCH)
+            atomic_compare_exchange_strong(&app->pid, &pid, -1);
     }
+    pthread_mutex_unlock(&apps->scan_lock);
 #else
     (void)apps; // Windows 无后台进程，pid 恒 -1
 #endif
@@ -44,6 +44,7 @@ int apps_init(apps_t *apps, prts_t *prts) {
     log_info("==> Apps Initializing...");
     apps->app_count = 0;
     apps->prts = prts;
+    pthread_mutex_init(&apps->scan_lock, NULL);
 
     apps->parse_log_f = fopen(APPS_PARSE_LOG, "w");
     if (apps->parse_log_f == NULL) {
@@ -83,6 +84,7 @@ int apps_init(apps_t *apps, prts_t *prts) {
 }
 
 int apps_reload(apps_t *apps) {
+    pthread_mutex_lock(&apps->scan_lock);
     // 重扫会重建整个 apps[] 数组,运行中的后台应用 pid 会被清掉,导致
     // bg_app_check_timer 追踪不到、退出时无法 kill。先按 uuid 快照旧 pid,重扫后回填。
     struct { uuid_t uuid; int pid; } bg_snapshot[APPS_MAX];
@@ -128,6 +130,7 @@ int apps_reload(apps_t *apps) {
 #endif
 
     log_info("==> Apps reloaded! %d apps loaded", apps->app_count);
+    pthread_mutex_unlock(&apps->scan_lock);
     return errcnt;
 }
 
@@ -158,22 +161,30 @@ int apps_destroy(apps_t *apps) {
 #endif
     if (apps->parse_log_f)
         fclose(apps->parse_log_f);
+    pthread_mutex_destroy(&apps->scan_lock);
     return 0;
 }
 
-extern int g_exitcode;
-extern int g_running;
-
 #ifndef _WIN32
+static void write_shell_arg(FILE *file, const char *value)
+{
+    fputc('\'', file);
+    for (; *value; value++) {
+        if (*value == '\'') fputs("'\\''", file);
+        else fputc(*value, file);
+    }
+    fputc('\'', file);
+}
+
 static int launch_app_foreground(const char *basename, const char *working_dir,
                                  const char *args) {
     if (!basename || !working_dir)
         return -1;
 
-    char exec[128];
-    join_path(exec, sizeof(exec), working_dir, basename);
-    if (!file_exists_readable(exec)) {
-        log_error("executable file not found: %s", exec);
+    char exec[PATH_MAX], resolved[PATH_MAX];
+    if (snprintf(exec, sizeof(exec), "%s/%s", working_dir, basename) >= (int)sizeof(exec) ||
+        !realpath(exec, resolved) || access(resolved, X_OK) != 0) {
+        log_error("executable file unavailable: %s", exec);
         return -1;
     }
 
@@ -183,22 +194,20 @@ static int launch_app_foreground(const char *basename, const char *working_dir,
         return -1;
     }
 
-    fprintf(fp, "#!/bin/sh\n");
-    fprintf(fp, "chmod +x %s\n", exec);
-    fprintf(fp, "cd %s\n", working_dir);
-    if (args && args[0] != '\0') {
-        fprintf(fp, "%s %s\n", exec, args);
-    } else {
-        fprintf(fp, "%s\n", exec);
+    fputs("#!/bin/sh\ncd ", fp);
+    write_shell_arg(fp, working_dir);
+    fputs(" || exit 1\nexec ", fp);
+    write_shell_arg(fp, resolved);
+    if (args && *args) {
+        fputc(' ', fp);
+        write_shell_arg(fp, args);
     }
+    fputc('\n', fp);
+    int failed = ferror(fp) || fflush(fp) != 0 || fsync(fileno(fp)) != 0;
+    if (fclose(fp) != 0 || failed) return -1;
 
-    fflush(fp);
-    fsync(fileno(fp));
-    fclose(fp);
-
-    log_info("/tmp/appstart written: %s %s %s", exec, working_dir, args);
-    g_exitcode = EXITCODE_APPSTART;
-    g_running = 0;
+    log_info("/tmp/appstart written: %s %s %s", exec, working_dir, args ? args : "");
+    app_leave(0, EXITCODE_APPSTART);
     return 0;
 }
 
@@ -209,32 +218,46 @@ static int launch_app_background(const char *basename, const char *working_dir,
     if (!basename || !working_dir)
         return -1;
 
-    char exec_path[128];
-    join_path(exec_path, sizeof(exec_path), working_dir, basename);
-    if (!file_exists_readable(exec_path))
+    char exec_path[PATH_MAX], resolved[PATH_MAX];
+    if (snprintf(exec_path, sizeof(exec_path), "%s/%s", working_dir, basename) >= (int)sizeof(exec_path) ||
+        !realpath(exec_path, resolved) || access(resolved, X_OK) != 0)
         return -1;
 
-    pid_t pid = fork();
-    if (pid < 0)
+    int report[2];
+    if (pipe(report) < 0) return -1;
+    if (fcntl(report[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(report[0]);
+        close(report[1]);
         return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(report[0]);
+        close(report[1]);
+        return -1;
+    }
 
     if (pid == 0) {
-        if (setpgid(0, 0) != 0)
-            _exit(127);
-
-        if (chdir(working_dir) != 0)
-            _exit(127);
-
-        if (arg_path && arg_path[0] != '\0')
-            execl(exec_path, basename, arg_path, (char *)NULL);
-        else
-            execl(exec_path, basename, (char *)NULL);
-
+        close(report[0]);
+        if (setpgid(0, 0) == 0 && chdir(working_dir) == 0)
+            execl(resolved, basename, arg_path, (char *)NULL);
+        int error = errno;
+        while (write(report[1], &error, sizeof(error)) < 0 && errno == EINTR) {}
         _exit(127);
     }
 
+    close(report[1]);
     (void)setpgid(pid, pid);
-
+    int error = 0;
+    ssize_t n;
+    do n = read(report[0], &error, sizeof(error)); while (n < 0 && errno == EINTR);
+    close(report[0]);
+    if (n != 0) {
+        if (n < 0) kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        log_error("failed to start %s: %s", resolved, strerror(error ? error : EIO));
+        return -1;
+    }
     log_info("launched app background: %s,pid: %d", exec_path, pid);
     return pid; // 这个 pid，同时它也是 pgid
 }
@@ -248,6 +271,7 @@ static int kill_app_background(int pgid) {
 
     const int step_us = 50000;
     for (int waited = 0; waited < APPS_BG_KILL_TIMEOUT_US; waited += step_us) {
+        waitpid(pgid, NULL, WNOHANG);
         if (kill(-pgid, 0) == -1 && errno == ESRCH)
             return 0; // 组里已无人
         usleep(step_us);
@@ -309,10 +333,10 @@ int apps_try_launch_by_file(apps_t *apps, const char *working_dir,
         log_error("unable to get basename of %s", app->executable_path);
         return -1;
     }
-    char file_full_path[128];
-    join_path(file_full_path, sizeof(file_full_path), working_dir, basename);
-    if (!file_exists_readable(file_full_path)) {
-        log_error("file not found: %s", file_full_path);
+    char joined[PATH_MAX], file_full_path[PATH_MAX];
+    if (snprintf(joined, sizeof(joined), "%s/%s", working_dir, basename) >= (int)sizeof(joined) ||
+        !realpath(joined, file_full_path) || !file_exists_readable(file_full_path)) {
+        log_error("file not found: %s", joined);
         return -1;
     }
 
@@ -347,7 +371,7 @@ int apps_try_launch_by_index(apps_t *apps, int index) {
     if (app->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) {
         return -1;
     } else if (app->type == APP_TYPE_FOREGROUND) {
-        return launch_app_foreground(app->executable_path, app->app_dir, NULL);
+        return launch_app_foreground(path_basename(app->executable_path), app->app_dir, NULL);
     }
     return -1;
 }
@@ -359,7 +383,7 @@ int apps_toggle_bg_app_by_index(apps_t *apps, int index) {
     if (app->type != APP_TYPE_BACKGROUND)
         return -1;
     if (app->pid == -1) {
-        int pid = launch_app_background(app->executable_path, app->app_dir, NULL);
+        int pid = launch_app_background(path_basename(app->executable_path), app->app_dir, NULL);
         if (pid > 0) {
             app->pid = pid;
             return 0;

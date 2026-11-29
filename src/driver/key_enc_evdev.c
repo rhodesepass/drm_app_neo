@@ -16,7 +16,7 @@
 #include "overlay/spine.h"
 #include "ui_screens/screen_manager.h"
 #include "ui_screens/screens/screen_confirm.h"
-#include "ui_screens/screens/screen_oplist.h"
+
 
 #define BITS(n) (((n) + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long)))
 #define PULSE_MAX 64
@@ -191,6 +191,7 @@ static void scan_sources(key_enc_evdev_t *ctx)
 
 static void barrier(input_backend_t *b)
 {
+    screens_touch_feedback(false, 0, 0);
     b->pulse_count = 0;
     b->pressed = b->synthetic = false;
     for (int i = 0; i < KEY_ENC_EVDEV_MAX_FDS; ++i) {
@@ -238,8 +239,7 @@ static void action(input_backend_t *b, input_action_t a)
             break;
         case INPUT_TOUCH_HOLD:
             if (screens_current() == SCREEN_SPINNER) break;
-            if (screens_current() != SCREEN_OPLIST || !screen_oplist_touch_longpress())
-                pulse(b, LV_KEY_ESC);
+            pulse(b, LV_KEY_ESC);
             break;
         default: break;
     }
@@ -251,7 +251,15 @@ static bool deliver(key_enc_evdev_t *ctx, lv_indev_data_t *data,
 {
     input_backend_t *b = ctx->backend;
     if (synthetic && screens_current() == SCREEN_SPINNER) return false;
-    if (down && ctx->input_cb) ctx->input_cb(key);
+    if (down && ctx->input_cb && ctx->input_cb(key)) {
+        b->pressed = false;
+        b->synthetic = false;
+        b->last_key = 0;
+        data->key = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+        sync_mode(b);
+        return true;
+    }
     sync_mode(b);
     if (b->shutdown || b->muted) return false;
     b->last_key = key;
@@ -313,6 +321,11 @@ static void key_enc_evdev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
                     int steps;
                     input_action_t a = touch_gesture_frame(&s->gesture, s->contact, x,
                         s->flags, stamp, b->shutdown, &steps);
+                    if (b->shutdown)
+                        screen_confirm_shutdown_slide(a == INPUT_TOUCH_DOWN_CONFIRM
+                            ? 255 : touch_shutdown_progress(&s->gesture));
+                    screens_touch_feedback(s->gesture.down && !s->gesture.blocked && !b->muted,
+                        x, 0);
                     if (!b->muted) {
                         action(b, a);
                         while (steps != 0) {
@@ -360,13 +373,28 @@ static void key_enc_evdev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         if (!b->muted) {
             uint32_t tick = now_ms();
             action(b, power_gesture_tick(&s->power, tick));
-            if (s->touch) action(b, touch_gesture_tick(&s->gesture, tick));
+            if (s->touch) {
+                touch_gesture_t *g = &s->gesture;
+                if (g->down && !g->blocked) {
+                    unsigned progress = g->moved ? 0 : LV_MIN(tick - g->started, TOUCH_HOLD_MS) * 100 / TOUCH_HOLD_MS;
+                    screens_touch_feedback(true, g->last, progress);
+                }
+                action(b, touch_gesture_tick(g, tick));
+            }
         }
     }
     if (!b->pressed && b->pulse_count && !b->muted && !b->shutdown) {
         uint32_t key = b->pulses[0];
         memmove(b->pulses, b->pulses + 1, (size_t)--b->pulse_count * sizeof(*b->pulses));
-        if (deliver(ctx, data, key, true, -1, true)) return;
+        if (deliver(ctx, data, key, true, -1, true)) {
+            /* 同一滑动可产生多步；菜单已消费方向键时，在本轮读取剩余方向，
+             * 避免每步额外等待一个输入周期。控件接手的按压仍需正常释放。 */
+            if (!b->pressed && b->pulse_count &&
+                (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) &&
+                (b->pulses[0] == LV_KEY_LEFT || b->pulses[0] == LV_KEY_RIGHT))
+                data->continue_reading = true;
+            return;
+        }
     }
     data->key = b->last_key;
     data->state = b->pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;

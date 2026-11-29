@@ -23,5 +23,23 @@
 #define UI_BASE_WIDTH  360
 #define UI_BASE_HEIGHT 640
 
+enum {
+    UI_MENU_X = 152,
+    UI_MENU_WIDTH = 196,
+    UI_MENU_ROW_HEIGHT = 48,
+    UI_MENU_ROW_STEP = 50,
+    UI_TOUCH_TOP = 112,
+    UI_TOUCH_HEIGHT = 240,
+};
+
 // 安全边距 (基准单位)
 #define UI_SAFE_MARGIN 8
+
+// 关于页定下的字号。标题 24，正文 16，列表和按钮 15，次要信息 13。
+enum {
+    UI_FONT_TITLE = 24,
+    UI_FONT_HEAD = 20,
+    UI_FONT_BODY = 16,
+    UI_FONT_UI = 15,
+    UI_FONT_META = 13,
+};

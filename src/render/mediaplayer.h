@@ -2,6 +2,7 @@
 
 #include "config.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -72,6 +73,12 @@ int mediaplayer_play_video(mediaplayer_t *mediaplayer, const char *file);
 
 /* stop current decoding if running */
 int mediaplayer_stop(mediaplayer_t *mediaplayer);
+
+/* 停掉当前解码，并拒绝之后的 play，直到 mediaplayer_release。
+ * hold 返回时文件描述符已经关掉。 */
+int mediaplayer_hold(mediaplayer_t *mediaplayer);
+void mediaplayer_release(mediaplayer_t *mediaplayer);
+bool mediaplayer_playback_held(const mediaplayer_t *mediaplayer);
 
 /* set video file path (takes effect on next play) */
 int mediaplayer_set_video(mediaplayer_t *mediaplayer, const char *path);

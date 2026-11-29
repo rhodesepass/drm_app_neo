@@ -24,13 +24,16 @@ typedef enum {
     SCREEN_WARNING,
     SCREEN_CONFIRM,
     SCREEN_USBSELECT,
+    SCREEN_ABOUT,
+    SCREEN_FIDO,
+    SCREEN_MAINTAIN,
     SCREEN_COUNT
 } screen_id_t;
 
 // 建 group、注册各屏、显示首屏 (须在 font_registry_init 之后)。
 void screens_init(void);
 
-// 切到目标屏：按其停靠 Y 调度 UI 平面滑动 (ui_plane seam) + 换 LVGL 内容。
+// 菜单可见期间独占 C8 前景。
 void screen_show(screen_id_t id);
 
 // 驱动当前屏的 tick (若该屏注册了 tick)。
@@ -38,6 +41,7 @@ void screens_tick(void);
 
 // 当前屏。
 screen_id_t screens_current(void);
+bool screens_palette_ready(void);
 
 // 键盘导航分组 (各屏在 SCREEN_LOAD_START 时把自己的可聚焦控件加进来)。
 lv_group_t *screens_group(void);
@@ -45,9 +49,9 @@ lv_group_t *screens_group(void);
 // 标记某屏缓存过期；下次实际加载该屏时安全重建，读到最新后端数据。
 void screens_rebuild(screen_id_t id);
 
-// 编码器/按键导航状态机 (原 scr_transition.c 的 screen_key_event_cb)。
-// 设备侧把硬件按键喂进来即可；sim 当前不驱动它 (维持鼠标点按 + group)。
-void screens_handle_key(uint32_t key);
+// 返回 true 时，按键已经由页面消费。
+bool screens_handle_key(uint32_t key);
+void screens_touch_feedback(bool down, int position, unsigned progress);
 void screens_power_short(void);
 void screens_power_double(void);
 void screens_power_long(void);
@@ -55,22 +59,8 @@ void screens_power_long(void);
 // ---- 平台服务钩子 (弱符号默认空实现，设备侧用强符号覆盖) ----
 // 关机确认 (设备 -> ui_confirm(SHUTDOWN))
 void ui_hook_shutdown_request(void);
-// 过渡动画期间静音/解禁按键 (设备 -> key_enc_evdev_mute)，sim 弱默认空。
-void ui_hook_input_mute(bool mute);
-// 扩列图按键 (设备 -> ui_backend_displayimg_key)
-void ui_hook_displayimg_key(uint32_t key);
-// 重启程序 (设备 -> g_running=0; g_exitcode=EXITCODE_RESTART_APP)
-void ui_hook_restart(void);
 // 格式化 SD 卡 (设备 -> EXITCODE_FORMAT_SD_CARD)，作为 confirm 的 proceed 回调
 void ui_hook_format_sd(void);
-// 进入串口/srgn 配置 (设备 -> EXITCODE_SRGN_CONFIG)
-void ui_hook_srgn_config(void);
-// 文件管理器：在给定容器内挂载 (设备 -> lv_file_explorer)，sim 弱默认空。
-void ui_hook_filemanager_mount(lv_obj_t *container);
-// 进入文件管理器屏时把文件表加入导航 group 并聚焦 (设备)，sim 弱默认空。
-void ui_hook_filemanager_enter(lv_group_t *group);
-// 离开文件管理器屏时把当前浏览目录存盘 (设备)，sim 弱默认空。
-void ui_hook_filemanager_leave(void);
 
 #ifdef __cplusplus
 }

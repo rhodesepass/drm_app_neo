@@ -1,93 +1,104 @@
 #include "screen_displayimg.h"
-
+#include "screen_common.h"
+#include "screen_manager.h"
+#include "ui_screens/handoff.h"
+#include "ui_screens/ui_backend.h"
+#include "ui_metrics.h"
 #include <string.h>
 
-#include "screen_common.h"
-#include "styles.h"
-#include "ui_backend.h"
-#include "ui_metrics.h"
-
-// 扩列图：图片本体由 LVGL 在 UI 平面渲染 (lv_image / lv_gif)，外加标题/序号/路径/无图提示。
 static struct {
-    lv_obj_t *size;
-    lv_obj_t *no_pic;
-    lv_obj_t *path;
-    lv_obj_t *img_box;    // 图片容器 (清空后重建 image/gif)
-    char      shown_path[256];
-} self;
+    lv_obj_t *root, *image, *empty, *message, *counter, *path;
+    char shown[256];
+    unsigned revision;
+} view;
+
+static void update_image(void)
+{
+    const char *src = ui_backend_dispimg_path();
+    if (view.image) {
+        lv_obj_delete(view.image);
+        view.image = NULL;
+    }
+    lv_strlcpy(view.shown, src, sizeof(view.shown));
+    const char *path = src[0] && src[1] == ':' ? src + 2 : src;
+    lv_label_set_text(view.path, path);
+    bool loaded = false;
+    if (*src) {
+        if (ui_backend_dispimg_is_gif()) {
+            view.image = lv_gif_create(view.root);
+            lv_gif_set_color_format(view.image, LV_COLOR_FORMAT_ARGB8888);
+            lv_gif_set_src(view.image, view.shown);
+            loaded = lv_gif_is_loaded(view.image);
+        } else {
+            lv_image_header_t info;
+            loaded = lv_image_decoder_get_info(src, &info) == LV_RESULT_OK;
+            if (loaded) {
+                view.image = lv_image_create(view.root);
+                lv_image_set_src(view.image, src);
+            }
+        }
+        if (loaded) {
+            lv_obj_set_size(view.image, S(360), S(640));
+            lv_image_set_inner_align(view.image, LV_IMAGE_ALIGN_CONTAIN);
+            lv_obj_move_background(view.image);
+        }
+    }
+    if (loaded) lv_obj_add_flag(view.empty, LV_OBJ_FLAG_HIDDEN);
+    else {
+        lv_label_set_text(view.message, *src ? "图片无法读取" : "设备内没有扩列信息图\n请将图片复制到 /dispimg/");
+        lv_obj_remove_flag(view.empty, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void screen_event(lv_event_t *event)
+{
+    if (lv_event_get_target(event) != view.root) return;
+    if (lv_event_get_code(event) == LV_EVENT_SCREEN_LOAD_START) {
+        lv_group_remove_all_objs(screens_group());
+        update_image();
+        view.revision = ui_backend_dispimg_revision();
+        screen_displayimg_tick();
+    } else if (lv_event_get_code(event) == LV_EVENT_SCREEN_UNLOADED && view.image) {
+        lv_obj_delete(view.image);
+        view.image = NULL;
+    }
+}
 
 lv_obj_t *screen_displayimg_create(void)
 {
-    memset(&self, 0, sizeof(self));
-    lv_obj_t *root = ui_screen_root();
-    ui_header(root, "扩列信息");
-
-    // 图片容器铺满，置底 (标题/路径浮在其上)。
-    self.img_box = lv_obj_create(root);
-    lv_obj_set_pos(self.img_box, 0, 0);
-    lv_obj_set_size(self.img_box, S(UI_BASE_WIDTH), S(UI_BASE_HEIGHT));
-    lv_obj_set_style_pad_all(self.img_box, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_border_width(self.img_box, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_opa(self.img_box, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_clear_flag(self.img_box, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_move_background(self.img_box);
-
-    self.size = lv_label_create(root);
-    lv_obj_set_pos(self.size, S(157), S(16)); lv_obj_set_width(self.size, S(120));
-    add_style_label_large(self.size);
-    lv_label_set_text(self.size, "");
-
-    self.no_pic = lv_label_create(root);
-    lv_obj_set_pos(self.no_pic, S(48), S(119));
-    add_style_label_large(self.no_pic);
-    lv_label_set_text(self.no_pic, "Prts Warning:\n设备内没有扩列信息图...\n请将图片复制到\n/dispimg");
-
-    self.path = lv_label_create(root);
-    lv_obj_set_pos(self.path, S(10), S(615)); lv_obj_set_width(self.path, S(340));
-    lv_label_set_long_mode(self.path, LV_LABEL_LONG_DOT);
-    add_style_label_small(self.path);
-    lv_label_set_text(self.path, "");
-
-    screen_displayimg_tick();
-    return root;
+    memset(&view, 0, sizeof(view));
+    view.root = ui_screen_root_bare();
+    view.empty = hf_panel(view.root, 24, 160, 312, 92, ui_theme_is_dark() ? 230 : 245);
+    view.message = hf_label(view.empty, 15, 18, 280, UI_FONT_BODY, "");
+    lv_obj_t *footer = hf_panel(view.root, 12, 556, 336, 72, ui_theme_is_dark() ? 225 : 245);
+    hf_label(footer, 12, 9, 196, UI_FONT_BODY, "扩列信息");
+    view.counter = hf_label(footer, 222, 10, 98, UI_FONT_META, "");
+    lv_obj_set_style_text_align(view.counter, LV_TEXT_ALIGN_RIGHT, 0);
+    view.path = hf_label(footer, 12, 38, 310, UI_FONT_META, "");
+    lv_obj_set_height(view.path, S(23));
+    lv_label_set_long_mode(view.path, LV_LABEL_LONG_DOT);
+    lv_obj_add_event_cb(view.root, screen_event, LV_EVENT_SCREEN_LOAD_START, NULL);
+    lv_obj_add_event_cb(view.root, screen_event, LV_EVENT_SCREEN_UNLOADED, NULL);
+    return view.root;
 }
 
 void screen_displayimg_tick(void)
 {
-    const char *v;
-    v = ui_backend_dispimg_size(); if (strcmp(v, lv_label_get_text(self.size)) != 0) lv_label_set_text(self.size, v);
-    v = ui_backend_dispimg_path(); if (strcmp(v, lv_label_get_text(self.path)) != 0) lv_label_set_text(self.path, v);
-
-    bool warn = ui_backend_dispimg_has_warning();
-    bool hidden = lv_obj_has_flag(self.no_pic, LV_OBJ_FLAG_HIDDEN);
-    if (warn == hidden) { // 需切换可见性
-        if (warn) lv_obj_clear_flag(self.no_pic, LV_OBJ_FLAG_HIDDEN);
-        else      lv_obj_add_flag(self.no_pic, LV_OBJ_FLAG_HIDDEN);
+    const char *count = ui_backend_dispimg_size();
+    if (strcmp(count, lv_label_get_text(view.counter))) lv_label_set_text(view.counter, count);
+    unsigned revision = ui_backend_dispimg_revision();
+    if (revision != view.revision || strcmp(view.shown, ui_backend_dispimg_path())) {
+        update_image();
+        view.revision = revision;
     }
+}
 
-    // 图片本体：路径变化时清空重建 (gif/静图)。无图则只清空。
-    const char *p = warn ? "" : ui_backend_dispimg_path();
-    if (strcmp(p, self.shown_path) != 0) {
-        lv_strlcpy(self.shown_path, p, sizeof(self.shown_path));
-        lv_obj_clean(self.img_box);
-        if (!warn && p[0]) {
-            lv_obj_t *im;
-            if (ui_backend_dispimg_is_gif()) {
-                im = lv_gif_create(self.img_box);
-                lv_gif_set_color_format(im, LV_COLOR_FORMAT_RGB565);
-                lv_gif_set_src(im, p);
-            } else {
-                im = lv_image_create(self.img_box);
-                lv_image_set_src(im, p);
-            }
-            // 按屏幕等比缩放 (contain-fit)：取宽高比中较小的一边为准，避免图片溢出屏幕。
-            int32_t sw = lv_image_get_src_width(im), sh = lv_image_get_src_height(im);
-            if (sw > 0 && sh > 0) {
-                uint32_t zoom_w = (uint32_t)(S(UI_BASE_WIDTH) * 256 / sw);
-                uint32_t zoom_h = (uint32_t)(S(UI_BASE_HEIGHT) * 256 / sh);
-                lv_image_set_scale(im, zoom_w < zoom_h ? zoom_w : zoom_h);
-            }
-            lv_obj_center(im);
-        }
-    }
+bool screen_displayimg_key(uint32_t key)
+{
+    if (key == LV_KEY_ESC || key == LV_KEY_ENTER) screen_show(SCREEN_SPINNER);
+    else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
+        ui_backend_displayimg_key(key);
+        screen_displayimg_tick();
+    } else return false;
+    return true;
 }

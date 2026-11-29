@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "driver/drm_warpper.h"
+#include "driver/drm_warpper_control.h"
 #include "utils/log.h"
 #include "config.h"
 #include "utils/spsc_queue.h"
@@ -164,17 +165,28 @@ typedef struct {
     int n;
 } drained_frames_t;
 
-typedef struct {
-    pthread_mutex_t mutex;
-    pthread_cond_t cond;
-    bool done;
-    int result;
-} drm_warpper_fence_t;
-
 static inline int64_t dw_now_us(void){
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static int add_layer_pose(drmModeAtomicReq **req, uint32_t plane, const plane_prop_ids_t *p,
+                          const drm_warpper_queue_item_t *pose, bool move, bool fade)
+{
+    if ((fade && !p->alpha) || (move && (!p->crtc_x || !p->crtc_y))) return -ENOENT;
+    if (!*req && !(*req = drmModeAtomicAlloc())) return -ENOMEM;
+    int cursor = drmModeAtomicGetCursor(*req);
+    int ret = 0;
+    if (move) {
+        ret = drmModeAtomicAddProperty(*req, plane, p->crtc_x, (uint64_t)(int64_t)pose->x);
+        if (ret >= 0)
+            ret = drmModeAtomicAddProperty(*req, plane, p->crtc_y, (uint64_t)(int64_t)pose->y);
+    }
+    if (ret >= 0 && fade)
+        ret = drmModeAtomicAddProperty(*req, plane, p->alpha, alpha_to_prop(pose->alpha));
+    if (ret < 0) drmModeAtomicSetCursor(*req, cursor);
+    return ret < 0 ? ret : 0;
 }
 
 static void* drm_warpper_display_thread(void *arg){
@@ -194,6 +206,7 @@ static void* drm_warpper_display_thread(void *arg){
         drmModeAtomicReq *req = NULL;
         drained_frames_t drained[4] = { 0 };
         drm_warpper_fence_t *fences[4] = { 0 };
+        int pose_error[4] = {0};
         int commit_ret = 0;
 
         for(int i = 0; i < 4; i++){
@@ -201,8 +214,10 @@ static void* drm_warpper_display_thread(void *arg){
             plane_prop_ids_t *p = &drm_warpper->plane_props[i];
             if(!layer->used)
                 continue;
+            drm_warpper_queue_item_t pose = {0};
+            bool move = false, fade = false;
             drm_warpper_queue_item_t* item;
-            while(spsc_bq_try_pop(&layer->display_queue, (void**)&item) == 0){
+            while(!fences[i] && spsc_bq_try_pop(&layer->display_queue, (void**)&item) == 0){
                 switch(item->type){
                 case DRM_WARPPER_ITEM_FLIP_FB:
                     if(drained[i].n < DRM_WARPPER_DRAIN_MAX){
@@ -214,23 +229,21 @@ static void* drm_warpper_display_thread(void *arg){
                     }
                     break;
                 case DRM_WARPPER_ITEM_SET_COORD:
-                    if(!req) req = drmModeAtomicAlloc();
-                    drmModeAtomicAddProperty(req, drm_warpper->plane_ids[i],
-                                             p->crtc_x, (uint64_t)(int64_t)item->x);
-                    drmModeAtomicAddProperty(req, drm_warpper->plane_ids[i],
-                                             p->crtc_y, (uint64_t)(int64_t)item->y);
+                    pose.x = item->x;
+                    pose.y = item->y;
+                    move = true;
                     if(item->on_heap) free(item);
                     break;
                 case DRM_WARPPER_ITEM_SET_ALPHA:
-                    if(p->alpha){
-                        if(!req) req = drmModeAtomicAlloc();
-                        drmModeAtomicAddProperty(req, drm_warpper->plane_ids[i],
-                                                 p->alpha, alpha_to_prop(item->alpha));
-                    }
-                    else{
-                        log_error("layer %d has no alpha property", i);
-                    }
+                    pose.alpha = item->alpha;
+                    fade = true;
                     if(item->on_heap) free(item);
+                    break;
+                case DRM_WARPPER_ITEM_SET_POSE:
+                    pose = *item;
+                    move = fade = true;
+                    fences[i] = item->userdata;
+                    if (item->on_heap) free(item);
                     break;
                 case DRM_WARPPER_ITEM_FENCE:
                     fences[i] = item->userdata;
@@ -262,6 +275,11 @@ static void* drm_warpper_display_thread(void *arg){
                     if(p->zpos)
                         drmModeAtomicAddProperty(req, pl, p->zpos, (uint64_t)i);
                 }
+            }
+            if (move || fade) {
+                pose_error[i] = add_layer_pose(&req, drm_warpper->plane_ids[i], p, &pose, move, fade);
+                if (pose_error[i])
+                    log_error("Could not queue plane %u pose: %d", drm_warpper->plane_ids[i], pose_error[i]);
             }
         }
 
@@ -313,19 +331,8 @@ static void* drm_warpper_display_thread(void *arg){
                              (long long)vstat.max_us);
                     memset(&vstat, 0, sizeof(vstat));
                     vstat.last_us = now;
+                }
             }
-        }
-
-        for(int i = 0; i < 4; i++){
-            drm_warpper_fence_t *fence = fences[i];
-            if(!fence)
-                continue;
-            pthread_mutex_lock(&fence->mutex);
-            fence->result = commit_ret;
-            fence->done = true;
-            pthread_cond_signal(&fence->cond);
-            pthread_mutex_unlock(&fence->mutex);
-        }
 
             for(int i = 0; i < 4; i++){
                 layer_t* layer = &drm_warpper->layer[i];
@@ -352,6 +359,9 @@ static void* drm_warpper_display_thread(void *arg){
         else{
             if(vstat.last_us) vstat.empties++;
             drm_warpper_wait_for_vsync(drm_warpper);
+        }
+        for(int i = 0; i < 4; i++){
+            drm_warpper_fence_signal(fences[i], pose_error[i] ? pose_error[i] : commit_ret);
         }
     }
 
@@ -413,39 +423,46 @@ int drm_warpper_set_layer_alpha(drm_warpper_t *drm_warpper,int layer_id,int alph
     return drm_warpper_enqueue_display_item(drm_warpper, layer_id, item);
 }
 
-int drm_warpper_flush_layer(drm_warpper_t *drm_warpper,int layer_id){
-    drm_warpper_fence_t fence;
-    drm_warpper_queue_item_t *item;
-    int ret;
+int drm_warpper_set_layer_pose(drm_warpper_t *w, int layer_id, int x, int y, int alpha, bool wait){
+    if (layer_id != DRM_WARPPER_LAYER_OVERLAY && alpha != 255) return -EINVAL;
+    return drm_warpper_submit_control(w, layer_id, DRM_WARPPER_ITEM_SET_POSE,
+                                     x, y, alpha, wait, atomic_load(&w->thread_running), w->display_thread);
+}
 
-    item = calloc(1, sizeof(*item));
-    if(!item)
-        return -1;
+int drm_warpper_get_layer_pose(drm_warpper_t *w, int layer_id, int *x, int *y, int *alpha){
+    if (!w || !x || !y || !alpha || layer_id < 0 || layer_id >= 4 || !w->layer[layer_id].used)
+        return -EINVAL;
+    const plane_prop_ids_t *p = &w->plane_props[layer_id];
+    pthread_mutex_lock(&w->commit_mutex);
+    drmModeObjectProperties *props = drmModeObjectGetProperties(w->fd, w->plane_ids[layer_id],
+                                                               DRM_MODE_OBJECT_PLANE);
+    int ret = props ? 0 : -errno;
+    pthread_mutex_unlock(&w->commit_mutex);
+    if (!props) return ret ? ret : -EIO;
 
-    pthread_mutex_init(&fence.mutex, NULL);
-    pthread_cond_init(&fence.cond, NULL);
-    fence.done = false;
-    fence.result = 0;
-
-    item->type = DRM_WARPPER_ITEM_FENCE;
-    item->userdata = &fence;
-    item->on_heap = true;
-
-    ret = drm_warpper_enqueue_display_item(drm_warpper, layer_id, item);
-    if(ret == 0){
-        pthread_mutex_lock(&fence.mutex);
-        while(!fence.done)
-            pthread_cond_wait(&fence.cond, &fence.mutex);
-        ret = fence.result;
-        pthread_mutex_unlock(&fence.mutex);
+    int32_t px = 0, py = 0;
+    int opacity = -1, has_fb = -1, has_crtc = -1;
+    bool has_x = false, has_y = false;
+    for (uint32_t i = 0; i < props->count_props; ++i) {
+        uint32_t id = props->props[i];
+        uint64_t v = props->prop_values[i];
+        if (id == p->crtc_x) { px = (int32_t)v; has_x = true; }
+        else if (id == p->crtc_y) { py = (int32_t)v; has_y = true; }
+        else if (id == p->alpha) opacity = v >> 8;
+        else if (id == p->fb_id) has_fb = v != 0;
+        else if (id == p->crtc_id) has_crtc = v != 0;
     }
-    else{
-        free(item);
-    }
+    drmModeFreeObjectProperties(props);
+    if (!has_x || !has_y || opacity < 0 || has_fb < 0 || has_crtc < 0) return -ENOENT;
+    *x = px;
+    *y = py;
+    *alpha = has_fb && has_crtc ? opacity : 0;
+    return 0;
+}
 
-    pthread_cond_destroy(&fence.cond);
-    pthread_mutex_destroy(&fence.mutex);
-    return ret;
+int drm_warpper_flush_layer(drm_warpper_t *w,int layer_id){
+    return drm_warpper_submit_control(w, layer_id, DRM_WARPPER_ITEM_FENCE,
+                                     0, 0, 255, true, atomic_load(&w->thread_running), w->display_thread);
 }
 
 static int drm_warpper_open_device(void){
@@ -589,6 +606,7 @@ int drm_warpper_init(drm_warpper_t *drm_warpper){
 
 int drm_warpper_destroy(drm_warpper_t *drm_warpper){
     // 先停线程再释放资源（原实现先 close fd，线程还在用）
+    drm_warpper_close_display_queues(drm_warpper);
     atomic_store(&drm_warpper->thread_running, 0);
     log_info("wait for display thread to finish");
     pthread_join(drm_warpper->display_thread, NULL);
@@ -755,6 +773,7 @@ int drm_warpper_destroy_layer(drm_warpper_t *drm_warpper,int layer_id){
     if(!layer->used){
         return 0;
     }
+    drm_warpper_cancel_controls(&layer->display_queue);
     spsc_bq_destroy(&layer->display_queue);
     spsc_bq_destroy(&layer->free_queue);
     layer->used = false;
