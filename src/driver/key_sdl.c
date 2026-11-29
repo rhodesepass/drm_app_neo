@@ -160,7 +160,10 @@ static void key_sdl_read_cb(lv_indev_t * indev, lv_indev_data_t * data){
             s_last_key = ev.key;
             s_last_pressed = true;
             if(ctx && ctx->input_cb){
-                ctx->input_cb(ev.key);
+                if (ctx->input_cb(ev.key)) {
+                    s_last_pressed = false;
+                    s_last_key = 0;
+                }
             }
             sync_shutdown();
         } else {

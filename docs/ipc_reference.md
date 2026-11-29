@@ -126,6 +126,7 @@ typedef struct {
 | `UIX_NOT_FOUND` | `session_id` 不匹配（会话已被顶掉或不存在） |
 
 `func_mask` 位定义（`uix_usb_choice_t`）：bit0 = MTP，bit1 = EPASS，bit2 = FIDO，bit3 = 仅充电。
+bit8～11 按同一顺序标记当前模式（最多一位）；bit16 表示从设置主动打开选单。
 
 ## 两个跨线程机制
 

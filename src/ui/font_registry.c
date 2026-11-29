@@ -54,6 +54,7 @@ typedef struct {
     font_role_t role;
     int px;            // 实际像素 (已套 S())
     lv_font_t *font;
+    lv_font_t natural;
 } font_cache_entry_t;
 
 static struct {
@@ -137,6 +138,11 @@ const lv_font_t *font_get(font_role_t role, int base_px)
         log_error("font_registry: failed to load %s @ %dpx", path, px);
         return LV_FONT_DEFAULT;
     }
+    font_cache_entry_t *entry = &s_reg.entries[s_reg.count++];
+    entry->role = role;
+    entry->px = px;
+    entry->font = font;
+    int natural_height = font->line_height;
 
     // 收紧单行字体行高 (减少上下留白, 便于垂直居中)。多行角色 lh_pct=0 保持默认。
     if (s_faces[role].lh_pct > 0) {
@@ -149,11 +155,16 @@ const lv_font_t *font_get(font_role_t role, int base_px)
         font->fallback = font_get(FONT_ICON, base_px);
     }
 
-    s_reg.entries[s_reg.count].role = role;
-    s_reg.entries[s_reg.count].px = px;
-    s_reg.entries[s_reg.count].font = font;
-    s_reg.count++;
+    entry->natural = *font;
+    entry->natural.line_height = natural_height;
 
     log_info("font_registry: loaded role=%d %s @ %dpx", (int)role, s_faces[role].filename, px);
+    return font;
+}
+
+const lv_font_t *font_natural_metrics(const lv_font_t *font)
+{
+    for (int i = 0; i < s_reg.count; ++i)
+        if (s_reg.entries[i].font == font) return &s_reg.entries[i].natural;
     return font;
 }

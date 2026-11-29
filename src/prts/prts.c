@@ -87,14 +87,21 @@ inline static int get_switch_target_index(prts_t* prts){
 
 extern mediaplayer_t g_mediaplayer;
 
+static int play_video(const char *path)
+{
+    if (mediaplayer_playback_held(&g_mediaplayer)) return 0;
+    if (mediaplayer_play_video(&g_mediaplayer, path) == 0) return 0;
+    if (mediaplayer_playback_held(&g_mediaplayer)) return 0;
+    log_error("play_video failed: %s", path);
+    ui_warning(UI_WARNING_VIDEO_DECODE_ERROR);
+    return -1;
+}
+
 static void set_video_cb(void* userdata,bool is_last){
     log_trace("set_video_cb");
     prts_video_t* data = (prts_video_t*)userdata;
     mediaplayer_stop(&g_mediaplayer);
-    if(mediaplayer_play_video(&g_mediaplayer, data->path) != 0){
-        log_error("play_video failed: %s", data->path);
-        ui_warning(UI_WARNING_VIDEO_DECODE_ERROR);
-    }
+    play_video(data->path);
 }
 
 extern void mount_video_layer_callback(void *userdata,bool is_last);
@@ -103,10 +110,7 @@ static void set_video_mount_layer_cb(void* userdata,bool is_last){
     prts_video_t* data = (prts_video_t*)userdata;
     mediaplayer_stop(&g_mediaplayer);
     // 失败也要照常挂层：mount 是过渡编排的一环，跳过会让 overlay 卡在中段
-    if(mediaplayer_play_video(&g_mediaplayer, data->path) != 0){
-        log_error("play_video failed: %s", data->path);
-        ui_warning(UI_WARNING_VIDEO_DECODE_ERROR);
-    }
+    play_video(data->path);
 
     mount_video_layer_callback(userdata, is_last);
 }
@@ -155,19 +159,7 @@ static void schedule_opinfo_timer_cb(void* userdata,bool is_last){
     log_info("schedule_opinfo_timer_cb: showing opinfo for operator %d (%s)",
              data->target_operator_index, target_operator->operator_name);
 
-    // arknights 走专用实现；image / custom 在解析阶段翻译成元素列表走引擎
-    if(target_operator->opinfo_params.type == OPINFO_TYPE_ARKNIGHTS){
-        overlay_opinfo_show_arknights(prts->overlay, &target_operator->opinfo_params);
-    }
-    else if(target_operator->opinfo_params.type == OPINFO_TYPE_SPINE){
-        overlay_spine_show(prts->overlay, &target_operator->opinfo_params);
-    }
-    else if(target_operator->opinfo_params.type != OPINFO_TYPE_NONE){
-        overlay_opinfo_show_elements(prts->overlay, &target_operator->opinfo_params);
-    }
-    else{
-        log_error("schedule_opinfo_timer_cb: invalid opinfo type: %d", target_operator->opinfo_params.type);
-    }
+    overlay_opinfo_show(prts->overlay, &target_operator->opinfo_params);
     prts->state = PRTS_STATE_IDLE;
 
     if(data->on_heap){
@@ -556,9 +548,12 @@ static void prts_order_apply(prts_t* prts){
 
 // 把 from 处的干员移动到 to 处(列表拖动)。仅改内存，不落盘(逐格移动，落盘留到排序退出)。
 void prts_move_operator(prts_t* prts, int from, int to){
-    if(from < 0 || from >= prts->operator_count) return;
-    if(to < 0 || to >= prts->operator_count) return;
-    if(from == to) return;
+    pthread_mutex_lock(&prts->catalog_lock);
+    if (from < 0 || from >= prts->operator_count || to < 0 ||
+        to >= prts->operator_count || from == to) {
+        pthread_mutex_unlock(&prts->catalog_lock);
+        return;
+    }
 
     atomic_store(&prts->is_auto_switch_blocked, 1);
 
@@ -586,6 +581,7 @@ void prts_move_operator(prts_t* prts, int from, int to){
     }
 
     atomic_store(&prts->is_auto_switch_blocked, 0);
+    pthread_mutex_unlock(&prts->catalog_lock);
 }
 
 static void prts_reload_assets(prts_t* prts,bool is_first_load) {
@@ -593,6 +589,7 @@ static void prts_reload_assets(prts_t* prts,bool is_first_load) {
     uuid_t operator_uuid_before;
 
     atomic_store(&prts->is_auto_switch_blocked,1);
+    pthread_mutex_lock(&prts->catalog_lock);
 
     if(!is_first_load){
         memcpy(&operator_uuid_before, &prts->operators[prts->operator_index].uuid, sizeof(uuid_t));
@@ -630,6 +627,7 @@ static void prts_reload_assets(prts_t* prts,bool is_first_load) {
         if(prts_operators_reserve(prts, 1) != 0){
             log_error("prts_reload_assets: reserve for fallback failed");
             atomic_store(&prts->is_auto_switch_blocked,0);
+            pthread_mutex_unlock(&prts->catalog_lock);
             return;
         }
         prts_operator_try_load(prts, &prts->operators[0], (char *)respath(PRTS_FALLBACK_ASSET_SUBDIR), PRTS_SOURCE_NAND, 0);
@@ -673,6 +671,7 @@ static void prts_reload_assets(prts_t* prts,bool is_first_load) {
     }
 
     atomic_store(&prts->is_auto_switch_blocked,0);
+    pthread_mutex_unlock(&prts->catalog_lock);
 }
 
 static void prts_tick_cb(void* userdata,bool is_last){
@@ -696,13 +695,12 @@ static void prts_tick_cb(void* userdata,bool is_last){
                     spsc_bq_push(&prts->req_queue, (void *)req);
                     return;
                 }
-                prts_reload_assets(prts, false);
-                // 素材回来了：若之前因片源丢失挂起，解除并重开当前干员。
-                // 注意 reload 在旧干员 uuid 已不存在时内部已 switch_operator(0)，
-                // 那种情况 state 已非 IDLE，这里不再重复 switch。
-                if(atomic_load(&prts->suspended)){
-                    atomic_store(&prts->suspended, 0);
-                    if(prts->state == PRTS_STATE_IDLE)
+                // 先放开播放，reload 里找不到旧干员时会自己 switch。
+                {
+                    bool was_suspended = atomic_exchange(&prts->suspended, 0);
+                    mediaplayer_release(&g_mediaplayer);
+                    prts_reload_assets(prts, false);
+                    if(was_suspended && prts->state == PRTS_STATE_IDLE)
                         switch_operator(prts, prts->operator_index);
                 }
                 break;
@@ -790,6 +788,13 @@ void prts_request_reload_assets(prts_t* prts){
     spsc_bq_push(&prts->req_queue, (void *)req);
 }
 
+void prts_hold_playback(prts_t* prts)
+{
+    if (!prts) return;
+    atomic_store(&prts->suspended, 1);
+    mediaplayer_hold(&g_mediaplayer);
+}
+
 int prts_operators_reserve(prts_t* prts, int need){
     if(need <= prts->operator_capacity){
         return 0;
@@ -819,6 +824,7 @@ int prts_operators_reserve(prts_t* prts, int need){
 void prts_init(prts_t* prts, overlay_t* overlay){
     log_info("==> PRTS Initializing...");
     prts->overlay = overlay;
+    pthread_mutex_init(&prts->catalog_lock, NULL);
     prts->operators = NULL;
     prts->operator_capacity = 0;
     prts->operator_count = 0;
@@ -860,6 +866,7 @@ void prts_destroy(prts_t* prts){
     if(prts->overlay){
         overlay_abort(prts->overlay);
     }
+    pthread_mutex_lock(&prts->catalog_lock);
     for(int i = 0; i < prts->operator_count; i++){
         prts_operator_entry_free(&prts->operators[i]);
     }
@@ -867,4 +874,6 @@ void prts_destroy(prts_t* prts){
     prts->operators = NULL;
     prts->operator_capacity = 0;
     prts->operator_count = 0;
+    pthread_mutex_unlock(&prts->catalog_lock);
+    pthread_mutex_destroy(&prts->catalog_lock);
 }

@@ -28,6 +28,8 @@ typedef struct {
 
 void settings_init(settings_t *settings);
 void settings_update(settings_t *settings);
+// 只写背光节点，不改设置文件。调节预览用。
+void settings_set_brightness(int brightness);
 void settings_set_usb_mode(usb_mode_t usb_mode);
 void settings_lock(settings_t *settings);
 void settings_unlock(settings_t *settings);

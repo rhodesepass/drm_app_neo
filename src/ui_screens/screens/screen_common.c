@@ -11,7 +11,8 @@ lv_obj_t *ui_screen_root_bare(void)
     lv_obj_t *root = lv_obj_create(NULL);
     lv_obj_set_size(root, S(UI_BASE_WIDTH), S(UI_BASE_HEIGHT));
     lv_obj_set_style_pad_all(root, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    add_style_screen_bg(root);  // 方案背景底 (confirm/warning 之后自己盖 fill)
+    lv_obj_set_style_bg_opa(root, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
     return root;
 }
 

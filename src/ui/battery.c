@@ -1,6 +1,7 @@
 // UI 电池电量指示。数据来自 power_supply class 的 capacity/status，
 // 两个板型底下路线不同但接口一致，见 buildroot/board/rhodesisland/epass/BATTERY.md。
 #include "ui_screens/ui_services.h"
+#include "app_leave.h"
 #include "ui/font_registry.h"
 #include "utils/log.h"
 #include "utils/compat.h"
@@ -30,8 +31,6 @@ static pthread_t g_sample_thread;
 static atomic_int g_sample_run = 0;
 static atomic_int g_sample = -1;
 
-extern int g_running;
-extern int g_exitcode;
 extern settings_t g_settings;
 
 
@@ -153,7 +152,7 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
         bat_char = UI_BATTERY_FULL_CHAR;
     }
     if (charging)
-        lv_label_set_text_fmt(g_battery_obj, "%s %s", UI_BATTERY_CHARGING_CHAR, bat_char);
+        lv_label_set_text_fmt(g_battery_obj, "%s%s", UI_BATTERY_CHARGING_CHAR, bat_char);
     else
         lv_label_set_text(g_battery_obj, bat_char);
 
@@ -166,8 +165,7 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
         if (g_low_bat_count >= UI_BATTERY_LOW_BAT_TRIP_THRESHOLD) {
             if (g_settings.ctrl_word.lowbat_trip) {
                 log_error("low battery trip!");
-                g_running = 0;
-                g_exitcode = EXITCODE_SHUTDOWN;
+                app_leave(0, EXITCODE_SHUTDOWN);
             }
         }
     }
@@ -192,8 +190,9 @@ int ui_battery_init(void){
 
     g_battery_obj = lv_label_create(lv_layer_top());
     if (!g_battery_obj) return -1;
-    lv_obj_align(g_battery_obj, LV_ALIGN_TOP_RIGHT,
-                 -S(UI_BATTERY_PADDING), S(UI_BATTERY_PADDING));
+    lv_obj_align(g_battery_obj, LV_ALIGN_TOP_LEFT,
+                 S(UI_BATTERY_PADDING), S(UI_BATTERY_PADDING));
+    lv_obj_set_style_text_letter_space(g_battery_obj, S(3), 0);
     lv_obj_set_style_text_font(g_battery_obj, font_get(FONT_ICON, UI_BATTERY_SIZE), LV_PART_MAIN);
     lv_obj_set_style_text_color(g_battery_obj, lv_color_hex(0xffffffff), LV_PART_MAIN);
     lv_label_set_text(g_battery_obj, "");

@@ -25,6 +25,10 @@ typedef enum {
     UIX_USB_CHOICE_CHARGE_ONLY = 3,
 } uix_usb_choice_t;
 
+#define UIX_USB_MODE_MASK      0xFu
+#define UIX_USB_CURRENT_SHIFT  8
+#define UIX_USB_SELECT_MANUAL  (1u << 16)
+
 // 外部确认（是/否弹窗）- 请求数据。
 typedef struct {
     char title[UIX_TITLE_MAX];
@@ -32,7 +36,7 @@ typedef struct {
     uint32_t timeout_ms;  // 0 = 不超时（发起方自管）
 } ipc_req_uix_confirm_start_data_t;
 
-// USB 功能选择 - 请求数据。bit0=MTP bit1=EPASS bit2=FIDO bit3=仅充电
+// USB 功能选择 - 请求数据。低 4 位为可用模式，8..11 位标记当前模式。
 typedef struct {
     uint32_t func_mask;
     uint32_t timeout_ms;

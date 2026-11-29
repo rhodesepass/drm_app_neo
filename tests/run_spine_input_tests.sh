@@ -12,7 +12,10 @@ import sys
 
 root = Path(sys.argv[1])
 parser = argparse.ArgumentParser(description="复用现有 PC 构建的编译选项，运行 Spine 配置与触控路由回归")
-parser.add_argument("pc_build", nargs="?", type=Path, default=root / "build/spine-pc",
+default_build = root / "build_pc"
+if not (default_build / "compile_commands.json").is_file():
+    default_build = root / "build/spine-pc"
+parser.add_argument("pc_build", nargs="?", type=Path, default=default_build,
                     help="已配置并生成 compile_commands.json 的 Spine PC 构建目录")
 parser.add_argument("--output", type=Path, help="测试输出目录，默认 PC 构建目录下 spine-input-tests")
 args = parser.parse_args(sys.argv[2:])
@@ -56,7 +59,7 @@ output = (args.output or args.pc_build / "spine-input-tests").resolve()
 output.mkdir(parents=True, exist_ok=True)
 for name, dependencies in (
     ("test_spine_options", ("src/utils/misc.c", "src/utils/cJSON.c")),
-    ("test_spine_touch", ("src/driver/input_gestures.c",)),
+    ("test_spine_touch", ("src/driver/input_gestures.c", "src/utils/log.c")),
 ):
     executable = output / name
     # Release 数据库带 NDEBUG；测试必须保留断言，未调用的应用函数由 gc-sections 丢弃。

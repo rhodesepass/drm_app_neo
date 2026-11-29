@@ -45,6 +45,11 @@ static uint32_t start_locked(uix_kind_t kind, uint32_t timeout_ms) {
 
 uint32_t uix_session_confirm_start(const ipc_req_uix_confirm_start_data_t *req) {
     pthread_mutex_lock(&S.mtx);
+    // 浏览器可能在插入 FIDO 密钥后立即请求确认，切换提示应让出屏幕。
+    if (S.kind == UIX_KIND_USB_SELECT && S.state == UIX_PENDING &&
+        !(S.func_mask & UIX_USB_SELECT_MANUAL) &&
+        (S.func_mask & (1u << (UIX_USB_CURRENT_SHIFT + UIX_USB_CHOICE_FIDO))))
+        S.kind = UIX_KIND_NONE;
     uint32_t id = start_locked(UIX_KIND_CONFIRM, req->timeout_ms);
     if (id) {
         memcpy(S.title, req->title, sizeof(S.title));

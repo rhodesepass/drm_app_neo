@@ -74,6 +74,8 @@ input_action_t touch_gesture_frame(touch_gesture_t *s, bool down, int x,
                     action = INPUT_TOUCH_DOWN_CONFIRM;
             } else if (!s->moved && !s->held && elapsed >= TOUCH_TAP_MIN_MS && elapsed <= TOUCH_TAP_MAX_MS) {
                 action = INPUT_TOUCH_TAP;
+            } else if (!s->moved && !s->held && elapsed >= TOUCH_HOLD_MS) {
+                action = INPUT_TOUCH_HOLD;
             }
         }
         s->down = false;
@@ -102,6 +104,15 @@ input_action_t touch_gesture_frame(touch_gesture_t *s, bool down, int x,
         s->remainder -= *steps * TOUCH_NAV_STEP;
     }
     return INPUT_NONE;
+}
+
+int touch_shutdown_progress(const touch_gesture_t *s)
+{
+    if (!s->down || s->blocked || !s->shutdown) return 0;
+    int travel = s->last - s->start;
+    if (travel < 0) travel = 0;
+    if (travel > TOUCH_CONFIRM_DISTANCE) travel = TOUCH_CONFIRM_DISTANCE;
+    return travel * 255 / TOUCH_CONFIRM_DISTANCE;
 }
 
 input_action_t touch_gesture_tick(touch_gesture_t *s, uint32_t now)

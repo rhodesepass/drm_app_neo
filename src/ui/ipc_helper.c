@@ -31,7 +31,9 @@ static void uix_confirm_cancel(void) {
 // 交互屏还在最前时收屏，否则不打扰用户当前所在界面
 static void uix_dismiss_ui(void){
     screen_id_t cur = screens_current();
-    if(cur == SCREEN_CONFIRM || cur == SCREEN_USBSELECT){
+    if(cur == SCREEN_USBSELECT){
+        screen_usbselect_dismiss();
+    } else if(cur == SCREEN_CONFIRM){
         screen_show(SCREEN_SPINNER);
     }
     g_uix_shown_id = 0;
@@ -44,6 +46,7 @@ static void uix_show(void){
     uix_kind_t kind = uix_session_snapshot(&id, title, sizeof(title), desc, sizeof(desc), &mask);
     switch(kind){
         case UIX_KIND_CONFIRM:
+            screen_usbselect_dismiss();
             g_uix_shown_id = id;
             screen_confirm_show_uix(title, desc, uix_confirm_proceed, uix_confirm_cancel);
             break;

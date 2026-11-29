@@ -6,6 +6,7 @@
 #include <ui_screens/ui_services.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <signal.h>
 #include <sys/time.h>
 #ifndef _WIN32
@@ -29,6 +30,8 @@
 #include "prts/prts.h"
 #include "utils/misc.h"
 #include "utils/bmc.h"
+#include "ui_screens/ui_plane.h"
+#include "app_leave.h"
 
 /* global variables */
 drm_warpper_t g_drm_warpper;
@@ -44,9 +47,34 @@ apps_t g_apps;
 
 int g_running = 1;
 int g_exitcode = 0;
+volatile sig_atomic_t g_leave_committed;
+volatile sig_atomic_t g_planes_down;
+
+static int s_leave_code;
+static bool s_leave_started;
+
+static void leave_planes(void)
+{
+    // overlay 还盖着屏幕时先拆 video，再拆 overlay，CRTC 落到黑背景。
+    mediaplayer_stop(&g_mediaplayer);
+    drm_warpper_disable_layer_sync(&g_drm_warpper, DRM_WARPPER_LAYER_OVERLAY);
+    g_planes_down = 1;
+    g_exitcode = s_leave_code;
+    g_running = 0;
+}
+
+void app_leave(int held_dim, int exitcode)
+{
+    if (s_leave_started) return;
+    s_leave_started = true;
+    s_leave_code = exitcode;
+    g_leave_committed = 1;
+    ui_plane_fade_black(held_dim, leave_planes);
+}
 
 void signal_handler(int sig)
 {
+    if (g_leave_committed) return;
     log_info("received signal %d, shutting down", sig);
     g_running = 0;
     g_exitcode = 0;
@@ -97,7 +125,6 @@ int video_layer_ensure_mount(int src_w, int src_h){
 
 void mount_video_layer_callback(void *userdata,bool is_last){
     mediaplayer_remount_video_layer(&g_mediaplayer);
-    drm_warpper_set_layer_coord(&g_drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 0,0);
 }
 
 
@@ -233,20 +260,10 @@ int main(int argc, char *argv[]){
     // ============ APPS 初始化 ===============
     if (apps_init(&g_apps, &g_prts) != 0) return 1;
 
-    // ============ LVGL 初始化 ===============
-    if (drm_warpper_init_layer(
-        &g_drm_warpper, 
-        DRM_WARPPER_LAYER_UI, 
-        UI_WIDTH, UI_HEIGHT, 
-        DRM_WARPPER_LAYER_MODE_RGB565
-    ) != 0) return 1;
-
     if (lvgl_drm_warp_init(&g_lvgl_drm_warp, &g_drm_warpper,&g_layer_animation,&g_prts,&g_apps) != 0) {
         log_error("LVGL initialization failed; leaving BMC in recovery-safe mode");
         return 1;
     }
-    // drm_warpper_set_layer_coord(&g_drm_warpper, DRM_WARPPER_LAYER_UI, 0, SCREEN_HEIGHT);
-    // drm_warpper_set_layer_coord(&g_drm_warpper, DRM_WARPPER_LAYER_OVERLAY, OVERLAY_WIDTH, 0);
 
 
     // ============ 主循环 ===============

@@ -33,6 +33,7 @@ void font_registry_deinit(void);
 // 取 (role, base_px) 对应的字体；base_px 为 360 基准字号，内部套 S()。
 // 同一 (role, px) 复用同一句柄。失败返回 LVGL 内建默认字体 (不为 NULL)。
 const lv_font_t *font_get(font_role_t role, int base_px);
+const lv_font_t *font_natural_metrics(const lv_font_t *font);
 
 #ifdef __cplusplus
 }

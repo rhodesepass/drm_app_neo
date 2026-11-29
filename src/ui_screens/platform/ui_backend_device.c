@@ -13,10 +13,13 @@
 #include "apps/apps.h"
 #include "apps/apps_types.h"
 #include "apps/extmap.h"
+#include "render/mediaplayer.h"
 #include "utils/settings.h"
 #include "utils/log.h"
 #include "utils/misc.h"
 #include "utils/bmc.h"
+#include "system/boot_info.h"
+#include "system/boot_source.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,8 +27,18 @@
 #include <stdint.h>
 #include <limits.h>
 #include <dirent.h>
+#include <errno.h>
+#include <unistd.h>
+#ifndef EPASS_PC_TARGET
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
+#ifndef _WIN32
+#include <sys/statvfs.h>
+#endif
 
 extern settings_t g_settings;
+extern mediaplayer_t g_mediaplayer;
 
 static prts_t *s_prts;
 static apps_t *s_apps;
@@ -43,6 +56,7 @@ static struct {
     char forced[DISPLAYIMG_MAX_PATH_LENGTH]; // IPC 强制显图 (优先于列表)
     bool forced_is_gif;
     bool forced_active;
+    unsigned revision;
 } s_di;
 
 static int dispimg_type(const char *name) // 0=jpg 1=png 2=bmp 3=gif -1=非法
@@ -63,6 +77,7 @@ static int dispimg_type(const char *name) // 0=jpg 1=png 2=bmp 3=gif -1=非法
 
 static void dispimg_scan(void)
 {
+    s_di.revision++;
     s_di.count = 0;
     s_di.index = 0;
     s_di.forced_active = false;
@@ -89,9 +104,11 @@ static void dispimg_scan(void)
 const char *ui_backend_dispimg_size(void)
 {
     static char buf[32];
+    if (s_di.forced_active) return "外部图片";
     snprintf(buf, sizeof(buf), "%d/%d", s_di.count ? s_di.index + 1 : 0, s_di.count);
     return buf;
 }
+unsigned ui_backend_dispimg_revision(void) { return s_di.revision; }
 bool ui_backend_dispimg_has_warning(void)
 {
     return !s_di.forced_active && s_di.count == 0;
@@ -126,6 +143,7 @@ void ui_backend_dispimg_force(const char *path)
     set_lvgl_path(s_di.forced, sizeof(s_di.forced), path);
     s_di.forced_is_gif = (t == 3);
     s_di.forced_active = true;
+    s_di.revision++;
 }
 // 供 ui_services_device 的 ui_displayimg_rescan 调用 (IPC 素材刷新联动)。
 // screen_displayimg_tick 每帧按 s_di 当前状态 diff 重绘，这里只需重扫目录。
@@ -154,6 +172,10 @@ void ui_backend_brightness_set(int32_t v)
     settings_unlock(&g_settings);
     settings_update(&g_settings);
 }
+void ui_backend_brightness_apply(int32_t v)
+{
+    settings_set_brightness(v);
+}
 
 int  ui_backend_sw_mode_get(void)     { return (int)g_settings.switch_mode; }
 void ui_backend_sw_mode_set(int v)
@@ -171,12 +193,50 @@ void ui_backend_sw_interval_set(int v)
     settings_unlock(&g_settings);
     settings_update(&g_settings);
 }
-// usb_mode 已废弃（USB 归 usb_aio_handler 的 greeter 流程），接口保留做兼容
-#ifdef EPASS_PC_TARGET
-void ui_backend_usb_reset(void)       { log_info("[pc] usb reset (usbaioctl unavailable)"); }
-#else
-void ui_backend_usb_reset(void)       { system("usbaioctl greeter &"); }
+static ui_usb_menu_t usb_menu_state;
+#ifndef EPASS_PC_TARGET
+static int usb_menu_fd = -1;
+static uint32_t usb_menu_started;
 #endif
+
+ui_usb_menu_t ui_backend_usb_menu_open(void)
+{
+    if (usb_menu_state == UI_USB_MENU_PENDING) return usb_menu_state;
+#ifdef EPASS_PC_TARGET
+    usb_menu_state = UI_USB_MENU_FAILED;
+#else
+    struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "/tmp/usb_aio_ctl.sock" };
+    usb_menu_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (usb_menu_fd >= 0 && connect(usb_menu_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+        send(usb_menu_fd, "menu", 4, MSG_NOSIGNAL) == 4) {
+        usb_menu_started = lv_tick_get();
+        usb_menu_state = UI_USB_MENU_PENDING;
+    } else {
+        if (usb_menu_fd >= 0) close(usb_menu_fd);
+        usb_menu_fd = -1;
+        usb_menu_state = UI_USB_MENU_FAILED;
+    }
+#endif
+    return usb_menu_state;
+}
+
+ui_usb_menu_t ui_backend_usb_menu_poll(void)
+{
+#ifndef EPASS_PC_TARGET
+    if (usb_menu_state == UI_USB_MENU_PENDING) {
+        char reply[64];
+        ssize_t n = recv(usb_menu_fd, reply, sizeof(reply), 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) &&
+            lv_tick_elaps(usb_menu_started) < 15000)
+            return usb_menu_state;
+        usb_menu_state = n >= 2 && memcmp(reply, "OK", 2) == 0 ?
+                         UI_USB_MENU_OK : UI_USB_MENU_FAILED;
+        close(usb_menu_fd);
+        usb_menu_fd = -1;
+    }
+#endif
+    return usb_menu_state;
+}
 int  ui_backend_usb_mode_get(void)    { return (int)g_settings.usb_mode; }
 void ui_backend_usb_mode_set(int v)
 {
@@ -218,73 +278,54 @@ void ui_backend_theme_set(int id)
     g_settings.theme_id = (uint8_t)id;
     settings_unlock(&g_settings);
     settings_update(&g_settings);
-    ui_theme_apply(id);
 }
 
 // ================= 存储 / sysinfo (原 actions_sysinfo.c) =================
-static uint64_t fs_avail(const char *mp) { return fs_avail_bytes(mp); }
-static uint64_t fs_total(const char *mp) { return fs_total_bytes(mp); }
 static void fmt_size(uint64_t bytes, char *buf, size_t sz)
 {
     double v = (double)bytes;
     const char *u;
-    if (v >= 1024.0 * 1024 * 1024 * 1024) { v /= 1024.0 * 1024 * 1024 * 1024; u = "TB"; }
-    else if (v >= 1024.0 * 1024 * 1024)   { v /= 1024.0 * 1024 * 1024;        u = "GB"; }
-    else                                  { v /= 1024.0 * 1024;               u = "MB"; }
+    if (v >= 1024.0 * 1024 * 1024 * 1024) { v /= 1024.0 * 1024 * 1024 * 1024; u = " TiB"; }
+    else if (v >= 1024.0 * 1024 * 1024)   { v /= 1024.0 * 1024 * 1024;        u = " GiB"; }
+    else                                  { v /= 1024.0 * 1024;               u = " MiB"; }
     if (v >= 100)      snprintf(buf, sz, "%.0f%s", v, u);
     else if (v >= 10)  snprintf(buf, sz, "%.1f%s", v, u);
     else               snprintf(buf, sz, "%.2f%s", v, u);
 }
 
-int32_t ui_backend_nand_percent(void)
+bool ui_backend_has_data_card(void)
 {
-    uint64_t total = fs_total(NAND_MOUNT_POINT);
-    if (!total) return 0;
-    return (int32_t)(((total - fs_avail(NAND_MOUNT_POINT)) * 100) / total);
-}
-int32_t ui_backend_sd_percent(void)
-{
-    if (!is_sdcard_inserted()) return 0;
-    uint64_t total = fs_total(SD_MOUNT_POINT);
-    if (!total) return 0;
-    return (int32_t)(((total - fs_avail(SD_MOUNT_POINT)) * 100) / total);
-}
-const char *ui_backend_nand_label(void)
-{
-    static char buf[128], used[32], tot[32];
-    uint64_t total = fs_total(NAND_MOUNT_POINT);
-    fmt_size(total - fs_avail(NAND_MOUNT_POINT), used, sizeof(used));
-    fmt_size(total, tot, sizeof(tot));
-    snprintf(buf, sizeof(buf), "%s/%s", used, tot);
-    return buf;
-}
-const char *ui_backend_sd_label(void)
-{
-    static char buf[128], used[32], tot[32];
-    if (!is_sdcard_inserted()) return "SD卡不存在";
-    uint64_t total = fs_total(SD_MOUNT_POINT);
-    fmt_size(total - fs_avail(SD_MOUNT_POINT), used, sizeof(used));
-    fmt_size(total, tot, sizeof(tot));
-    snprintf(buf, sizeof(buf), "%s/%s", used, tot);
-    return buf;
+    return access("/sys/block/mmcblk0", F_OK) == 0;
 }
 
-static int read_head_lines(const char *path, char *ret, size_t sz, int n)
+static void read_storage(char *out, size_t size, bool sd)
 {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return -1;
-    char line[128];
-    size_t used = 0;
-    int cnt = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        size_t len = strlen(line);
-        if (used + len < sz) { memcpy(ret + used, line, len); used += len; ret[used] = '\0'; }
-        else break;
-        for (size_t i = 0; i < len; i++) if (line[i] == '\n') { if (++cnt >= n) goto done; }
+    const char *mountpoint = sd ? SD_MOUNT_POINT : NAND_MOUNT_POINT;
+    if (sd && !is_sd_mounted()) {
+        snprintf(out, size, "%s", ui_backend_has_data_card() ? "未挂载" : "未插卡");
+        return;
     }
-done:
-    fclose(fp);
-    return cnt;
+    uint64_t total, avail;
+#ifdef _WIN32
+    total = fs_total_bytes(mountpoint);
+    avail = fs_avail_bytes(mountpoint);
+#else
+    struct statvfs fs;
+    if (statvfs(mountpoint, &fs) < 0 || (sd && !is_sd_mounted())) {
+        snprintf(out, size, "读取失败");
+        return;
+    }
+    total = (uint64_t)fs.f_blocks * fs.f_frsize;
+    avail = (uint64_t)fs.f_bavail * fs.f_frsize;
+#endif
+    if (total == 0 || avail > total) {
+        snprintf(out, size, "读取失败");
+        return;
+    }
+    char used[20], capacity[20];
+    fmt_size(total - avail, used, sizeof(used));
+    fmt_size(total, capacity, sizeof(capacity));
+    snprintf(out, size, "%s / %s", used, capacity);
 }
 
 static const uint32_t crc_table[256] = {
@@ -321,75 +362,163 @@ static const uint32_t crc_table[256] = {
     0xbdbdf21cL,0xcabac28aL,0x53b39330L,0x24b4a3a6L,0xbad03605L,0xcdd70693L,0x54de5729L,0x23d967bfL,
     0xb3667a2eL,0xc4614ab8L,0x5d681b02L,0x2a6f2b94L,0xb40bbe37L,0xc30c8ea1L,0x5a05df1bL,0x2d02ef8dL
 };
-static uint32_t crc32_file(const char *path)
+static bool crc32_file(const char *path, uint32_t *out)
 {
     FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;
-    unsigned char buf[1024];
+    if (!fp) return false;
+    unsigned char buf[4096];
     size_t n;
     uint32_t crc = 0xffffffffUL;
     while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
         for (size_t i = 0; i < n; i++) crc = crc_table[(crc ^ buf[i]) & 0xff] ^ (crc >> 8);
+    bool ok = !ferror(fp);
     fclose(fp);
-    return crc ^ 0xffffffffUL;
+    if (ok) *out = crc ^ 0xffffffffUL;
+    return ok;
 }
 
-const char *ui_backend_sysinfo_text(void)
+static void read_memory(char *out, size_t size)
 {
-    static char buf[2048];
-    static int call_cnt = 0;
-    if (call_cnt != 0) {            // 每 300 次刷新一次 (约 10s, tick 频率)
-        if (++call_cnt >= 300) call_cnt = 0;
-        return buf;
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (!fp) return;
+    long total = -1, available = -1, free_kib = -1;
+    char line[128];
+    while (fgets(line, sizeof(line), fp)) {
+        if (sscanf(line, "MemTotal: %ld", &total) == 1) continue;
+        if (sscanf(line, "MemFree: %ld", &free_kib) == 1) continue;
+        if (sscanf(line, "MemAvailable: %ld", &available) == 1) break;
     }
-    call_cnt = 1;
-    char mem[512] = {0}, os[512] = {0};
-    char version[64], voltage[32], capacity[16], state[32];
-    if (bmc_read_attribute("bmc_version", version, sizeof(version)) < 0)
-        snprintf(version, sizeof(version), "未知");
-    if (bmc_read_attribute("voltage_now", voltage, sizeof(voltage)) < 0)
-        snprintf(voltage, sizeof(voltage), "未知");
-    if (bmc_read_attribute("capacity", capacity, sizeof(capacity)) < 0)
-        snprintf(capacity, sizeof(capacity), "未知");
-    if (bmc_read_attribute("power_state", state, sizeof(state)) < 0)
-        snprintf(state, sizeof(state), "未知");
-    read_head_lines("/proc/meminfo", mem, sizeof(mem), 3);
-    read_head_lines("/etc/os-release", os, sizeof(os), 2);
-    snprintf(buf, sizeof(buf),
-             "罗德岛电子通行认证程序-代号:%s\n"
-             "版本号: %s 校验码: %08X\n"
-             "程序生成时间: %s\n"
-             "BMC: %s 电源状态: %s\n"
-             "电量: %s%% 电压: %s uV\n"
-             "%s%s%s",
-             APP_SUBCODENAME, APP_VERSION_STRING, crc32_file("/proc/self/exe"),
-             COMPILE_TIME, version, state, capacity, voltage, mem, os, APP_ABOUT_MSG);
-    return buf;
+    fclose(fp);
+    if (total >= 0 && available >= 0 && free_kib >= 0)
+        snprintf(out, size, "总 %ld · 可用 %ld · 空闲 %ld MiB",
+                 total / 1024, available / 1024, free_kib / 1024);
+}
+
+static const char *boot_label(boot_source_t source)
+{
+    switch (source) {
+    case BOOT_SOURCE_NAND: return "NAND";
+    case BOOT_SOURCE_SD: return "SD 卡";
+    default: return "未知";
+    }
+}
+
+static void read_os(char *out, size_t size)
+{
+    FILE *fp = fopen("/etc/os-release", "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "PRETTY_NAME=", 12) != 0) continue;
+        char *value = line + 12;
+        if (*value == '"' || *value == '\'') value++;
+        value[strcspn(value, "\r\n\"'")] = '\0';
+        if (*value) safe_strcpy(out, size, value);
+        break;
+    }
+    fclose(fp);
+}
+
+void ui_backend_device_read(ui_device_info_t *info)
+{
+    const size_t size = sizeof(info->value[0]);
+    static char crc_text[16];
+    char raw[80];
+    for (int i = 0; i < UI_DEVICE_FIELD_COUNT; ++i)
+        safe_strcpy(info->value[i], size, "读取失败");
+    read_storage(info->storage[0], sizeof(info->storage[0]), false);
+    read_storage(info->storage[1], sizeof(info->storage[1]), true);
+    if (bmc_read_attribute("bmc_version", raw, sizeof(raw)) == 0)
+        safe_strcpy(info->value[UI_DEVICE_BMC], size, raw);
+    if (bmc_read_attribute("status", raw, sizeof(raw)) == 0) {
+        const char *power = raw;
+        if (strcmp(raw, "Discharging") == 0) power = "电池供电";
+        else if (strcmp(raw, "Charging") == 0) power = "充电中";
+        else if (strcmp(raw, "Full") == 0) power = "已充满";
+        else if (strcmp(raw, "Not charging") == 0) power = "外部供电";
+        else if (strcmp(raw, "Unknown") == 0) power = "状态未知";
+        safe_strcpy(info->value[UI_DEVICE_POWER], size, power);
+    }
+    int value;
+    if (bmc_read_attribute("voltage_now", raw, sizeof(raw)) == 0 &&
+        sscanf(raw, "%d", &value) == 1 && value >= 0 && value <= 20000000)
+        snprintf(info->value[UI_DEVICE_VOLTAGE], size, "%d.%03d V",
+                 value / 1000000, value / 1000 % 1000);
+    if (bmc_read_attribute("capacity", raw, sizeof(raw)) == 0 &&
+        sscanf(raw, "%d", &value) == 1 && value >= 0 && value <= 100)
+        snprintf(info->value[UI_DEVICE_CHARGE], size, "%d%%", value);
+    if (!crc_text[0]) {
+        uint32_t crc;
+        if (crc32_file("/proc/self/exe", &crc))
+            snprintf(crc_text, sizeof(crc_text), "%08X", crc);
+    }
+    if (crc_text[0]) safe_strcpy(info->value[UI_DEVICE_CRC], size, crc_text);
+    safe_strcpy(info->value[UI_DEVICE_VERSION], size, APP_VERSION_STRING);
+    safe_strcpy(info->value[UI_DEVICE_BUILD], size, COMPILE_TIME);
+    read_memory(info->value[UI_DEVICE_MEMORY], size);
+    read_os(info->value[UI_DEVICE_OS], size);
+    {
+        boot_info_t boot;
+        boot_info_load(&boot);
+        safe_strcpy(info->value[UI_DEVICE_MODEL], size, boot.model[0] ? boot.model : "未知");
+        safe_strcpy(info->value[UI_DEVICE_BOOT], size,
+                    boot_label(boot_source_from_cmdline(boot.cmdline)));
+    }
 }
 
 // ================= 干员列表 (原 actions_oplist.c) =================
-int ui_backend_oplist_count(void) { return s_prts ? s_prts->operator_count : 0; }
+int ui_backend_oplist_count(void)
+{
+    if (!s_prts) return 0;
+    if (pthread_mutex_trylock(&s_prts->catalog_lock)) return -1;
+    int count = s_prts->operator_count;
+    pthread_mutex_unlock(&s_prts->catalog_lock);
+    return count;
+}
 static const char *disp_type_badge(display_type_t t)
 {
     switch (t) {
-        case DISPLAY_360_640:  return "360";
-        case DISPLAY_480_854:  return "480";
-        case DISPLAY_720_1280: return "720";
+        case DISPLAY_360_640:  return "360×640";
+        case DISPLAY_480_854:  return "480×854";
+        case DISPLAY_720_1280: return "720×1280";
         default:               return NULL;
     }
 }
 bool ui_backend_oplist_get(int idx, ui_op_entry_t *out)
 {
-    if (!s_prts || idx < 0 || idx >= s_prts->operator_count) return false;
+    if (!s_prts || idx < 0 || pthread_mutex_trylock(&s_prts->catalog_lock)) return false;
+    if (idx >= s_prts->operator_count) {
+        pthread_mutex_unlock(&s_prts->catalog_lock);
+        return false;
+    }
     prts_operator_entry_t *op = &s_prts->operators[idx];
-    out->name      = op->operator_name;
-    out->desc      = op->description;
-    out->logo_path = op->icon_path;
+    snprintf(out->name, sizeof(out->name), "%s", op->operator_name);
+    snprintf(out->desc, sizeof(out->desc), "%s", op->description);
+    snprintf(out->logo_path, sizeof(out->logo_path), "%s", op->icon_path);
     out->sd        = (op->source != PRTS_SOURCE_NAND);
     out->res       = disp_type_badge(op->disp_type);
+    pthread_mutex_unlock(&s_prts->catalog_lock);
     return true;
 }
-int ui_backend_oplist_current(void) { return s_prts ? s_prts->operator_index : 0; }
+int ui_backend_oplist_current(void)
+{
+    if (!s_prts || atomic_load(&s_prts->suspended) ||
+        pthread_mutex_trylock(&s_prts->catalog_lock))
+        return -1;
+    int index = s_prts->operator_index;
+    int playing = -1;
+    if (index >= 0 && index < s_prts->operator_count) {
+        const prts_operator_entry_t *op = &s_prts->operators[index];
+        pthread_rwlock_rdlock(&g_mediaplayer.thread.rwlock);
+        if (mediaplayer_get_status(&g_mediaplayer) == MP_STATUS_PLAYING &&
+            (!strcmp(g_mediaplayer.input_path, op->loop_video.path) ||
+             (op->intro_video.enabled && !strcmp(g_mediaplayer.input_path, op->intro_video.path))))
+            playing = index;
+        pthread_rwlock_unlock(&g_mediaplayer.thread.rwlock);
+    }
+    pthread_mutex_unlock(&s_prts->catalog_lock);
+    return playing;
+}
 void ui_backend_oplist_select(int idx)
 {
     if (s_prts) prts_request_set_operator(s_prts, idx);
@@ -397,6 +526,10 @@ void ui_backend_oplist_select(int idx)
 void ui_backend_oplist_refresh(void)
 {
     if (s_prts) prts_request_reload_assets(s_prts);
+}
+void ui_backend_playback_hold(void)
+{
+    if (s_prts) prts_hold_playback(s_prts);
 }
 void ui_backend_oplist_move(int from, int to)
 {
@@ -418,28 +551,32 @@ bool ui_backend_applist_get(int idx, ui_app_entry_t *out)
     out->desc      = a->description;
     out->logo_path = a->icon_path;
     out->sd        = (a->source != APP_SOURCE_NAND);
-    if (a->type == APP_TYPE_BACKGROUND) out->state = (a->pid != -1) ? UI_APP_BG : UI_APP_STOPPED;
-    else                                out->state = UI_APP_FG;
+    out->version   = a->app_version[0] ? a->app_version : "未知";
+    out->kind      = a->type == APP_TYPE_BACKGROUND ? "后台应用" :
+                     a->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY ? "文件查看器" : "前台应用";
+    out->state = a->type == APP_TYPE_BACKGROUND && a->pid > 0 ? UI_APP_BG : UI_APP_STOPPED;
     return true;
 }
-void ui_backend_applist_select(int idx)
+bool ui_backend_applist_select(int idx)
 {
-    if (!s_apps || idx < 0 || idx >= s_apps->app_count) return;
+    if (!s_apps || idx < 0 || idx >= s_apps->app_count) return false;
     app_entry_t *a = &s_apps->apps[idx];
     switch (a->type) {
         case APP_TYPE_FOREGROUND_EXTENSION_ONLY:
             ui_warning(UI_WARNING_APP_NO_DIRECT_START);
-            break;
+            return false;
         case APP_TYPE_FOREGROUND:
-            apps_try_launch_by_index(s_apps, idx);
+            if (apps_try_launch_by_index(s_apps, idx) == 0) return true;
             break;
         case APP_TYPE_BACKGROUND:
-            apps_toggle_bg_app_by_index(s_apps, idx);
+            if (apps_toggle_bg_app_by_index(s_apps, idx) == 0) return true;
             break;
         default:
             log_error("applist_select: unknown app type %d", a->type);
             break;
     }
+    ui_warning_custom("应用操作失败", "请检查应用文件和存储设备。", UI_ICON_TRIANGLE_EXCLAMATION, UI_COLOR_WARNING);
+    return false;
 }
 
 // ================= 日志查看 =================

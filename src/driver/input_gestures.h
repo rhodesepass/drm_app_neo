@@ -39,4 +39,5 @@ void touch_gesture_cancel(touch_gesture_t *s);
 input_action_t touch_gesture_frame(touch_gesture_t *s, bool down, int x,
                                    unsigned flags, uint32_t now, bool shutdown,
                                    int *steps);
+int touch_shutdown_progress(const touch_gesture_t *s);
 input_action_t touch_gesture_tick(touch_gesture_t *s, uint32_t now);

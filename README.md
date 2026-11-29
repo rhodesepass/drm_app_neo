@@ -2,58 +2,67 @@
 
 # 电子通行证播放器程序 Proj0cpy
 
-基于DRM、LVGL和一点寄存器魔法的“方舟通行证”展示程序
+基于 DRM 和 LVGL 的“方舟通行证”展示程序。视频常驻底层。菜单、触摸反馈和干员 overlay 共享一张 C8 前景缓冲。菜单接管前景时使用 UI 调色板，透明区域露出视频；交还前景后由 overlay 恢复绘制。
 
 ```mermaid
 graph TD
-    %% ===== Top -> Bottom blend order: 2 / 1 / 0 =====
-    
-    subgraph MGMT["Managements"]
-        PRTS["PRTS 调度/定时器<br/>src/prts/*"]
-        APP["拓展APP/IPC<br/>src/apps/*"]
-        
-        APP --> PRTS
-    end
-
-    subgraph L2["Layer 2 / UI (RGB565) - Top"]
-        LVGL["LVGL 渲染与线程<br/>src/render/lvgl_drm_warp.c"]
-        EEZ["EEZ Studio 生成 UI<br/> eeZ_design/src/ui/*"]
-        ACTIONS["业务回调/逻辑<br/>src/ui/actions_*.c<br/>src/ui/scr_transition.c 等"]
-        EEZ --> LVGL
-        ACTIONS --> LVGL
-    end
-
-    subgraph L1["Layer 1 / Overlay - Middle"]
-        OVERLAY["Overlay 绘制<br/>transitions/opinfo<br/>src/overlay/*"]
-        
-        PRTS --> OVERLAY
-    end
-
-    subgraph L0["Layer 0 / Video - Bottom"]
-        MP["Mediaplayer (Cedar 解码)<br/>src/render/mediaplayer.c"]
-        PRTS --> MP
-    end
-
-    subgraph DW["Driver: drm_warpper + custom ioctl"]
-        Q["display_queue/free_queue + display thread<br/>等待 vblank -> ioctl commit"]
-        IOCTL["DRM_IOCTL_SRGN_ATOMIC_COMMIT<br/>挂载 FB / 设置坐标 / 设置 alpha"]
-        DEBE["sun4i DEBE<br/>Plane Blend: 2/1/0"]
-        Q --> IOCTL --> DEBE
-    end
-    
-    subgraph UTILS["Utils"]
-        LOG["日志"]
-        BQ["队列"]
-        T["定时器"]
-        MISC["....."]
-    end
-
-    LVGL -->|"enqueue NORMAL FB"| Q
-    OVERLAY -->|"enqueue NORMAL FB"| Q
-    MP -->|"enqueue YUV FB"| Q
+    APP["应用 / IPC"] --> PRTS["PRTS 播放调度"]
+    PRTS --> MP["视频解码"]
+    PRTS --> OVERLAY["干员信息 / Spine / 转场"]
+    UI["LVGL 页面 / 触摸反馈"] --> CONVERT["分块 ARGB8888 绘制<br/>量化或复用已绘制的 C8 行"]
+    CONVERT -->|"UI 持有前景"| FG["C8 前景"]
+    OVERLAY -->|"overlay 持有前景"| FG
+    MP --> VIDEO["NV12 视频底层"]
+    FG --> DRM["DRM 显示合成"]
+    VIDEO --> DRM
 ```
 
+主页与七个功能页共用页面切换过渡。旧页整层滑出、淡到透明，显示提交完成后才在隐藏的 C8 缓冲上绘制下一页。首帧完成后新页滑入并淡回全亮，返回主页时方向相反。播放态与 UI 交接也使用前景层的位移和透明度。干员从实际所在位置退场，恢复像素和调色板后再从左侧入场。没有干员前景时，底层视频直接可见。
+
 ## 开始使用
+
+### D1s 菜单速度配置
+
+720 档默认使用 128 行绘制缓冲（360 KiB）、8,192 槽颜色缓存和主菜单行缓存。屏幕仍共用一张 900 KiB 的 C8 前景。主菜单首次按 LVGL 正常绘制；同一菜单项和选中状态的扫描行收齐后，滚动直接拷贝 C8 像素。行缓存按需分配，上限 256 KiB；离开主菜单释放像素页。上层遮挡或转场时交回 LVGL。可用 `EPASS_MENU_ROW_CACHE=0` 做运行时对照。
+
+两套内置主题使用与完整调色板匹配的精确候选表。C906 用 XTheadVector 扫描同色像素段，当主题没有对应的候选表时也可向量化比较最近色。设备共享的 LVGL 对可处理的纯色填充和透明、双色纹理混合启用 C906 快路径。720 档 UI 接管前景时，刷新、动画与输入定时器使用 17 ms，收起 UI 后恢复默认周期。
+
+在 Buildroot 的 `local.mk` 设置 `EPASS_DRM_APP_DRAW_LINES` 和 `EPASS_DRM_APP_C8_CACHE_BITS` 可覆盖快档；独立 CMake 构建对应 `EPASS_UI_DRAW_LINES`、`EPASS_UI_C8_CACHE_BITS`。720 档每增加 32 行耗费 90 KiB。64 行档使用 180 KiB，128 行档使用 360 KiB。播放器与设备端的 `liblvgl.so.9` 应配套使用。
+
+R0.5 在 1.008 GHz 下单进程回放，以实际 DRM dumb BO 接收 C8 像素。392×496 滚动帧在旧 16 行路径约用 28–30 ms 线程 CPU，其中量化和写入约 3.4–3.5 ms。快档第一次跑完 12 步导航时，滚动帧中位数约 3.3–3.5 ms，第二轮约 2.1 ms。测试覆盖 Sable 和孤星，两主题各 145 帧与旧版输出逐帧一致。使用真实时钟测量时，动画帧完成间隔的中位数由约 33 ms 降到 17.3 ms。这里测到 flush 完成，面板扫描在计时区间外。
+
+### 离线回放菜单
+
+应用页显示 5 项，干员页显示 4 项。两页在可见区上下各预留一个滚动槽，连续滑动时按每轮输入的最终选中项排版。用 `cmake --build build_pc --target check_catalog` 可在两档分辨率和两套主题下复测 64 项应用长列表的首尾、反向和快速连续输入。
+
+Linux PC 构建可用 `cmake --build build_pc --target bench_menu` 生成无显示器回放。
+`build_pc/bench_menu 0 16` 以 Sable 主题、16 行缓冲打开 720 菜单，再向下和向上各走六步。
+主题参数设为 1 时回放孤星。每个动画采样点打印重绘像素、flush 次数、主机渲染及转换耗时和 C8 校验值。
+`build_pc/bench_menu 0 1280 full` 可作整幅重绘参照。所有模式均使用固定的动画时间步长。
+
+D1s 播放器在 UI 线程内执行 LVGL 软件绘制。离线基准默认走同一路径。
+用 `build_pc/bench_menu 0 16 threaded` 可以在同一二进制上比较独立 swdraw 线程的耗时。
+设备端的 `app_360`、`app_720` 使用 Buildroot 一起构建的 `liblvgl.so.9`。
+
+2026-11-28 在 Ryzen 9 7940HS 上固定一个核，同一程序交替回放 12 轮。
+12 步导航累计绘制耗时的中位数，Sable 从独立线程的 73.1 ms 降至同步的 30.5 ms，
+孤星从 59.9 ms 降至 26.8 ms。计时覆盖导航事件、动画更新、LVGL 绘制和 C8 转换，
+排除帧校验、显示扫描和人为等待。两种线程模式下两套主题逐帧 C8 校验值相同。
+
+要单测 ARGB→C8，可在 PC 记录两套主题的真实 LVGL 分块，再将同一回放交给 PC 或 D1s 的 `bench_c8`。
+
+```sh
+cmake --build build_pc --target capture_menu_c8 bench_c8
+C8_TRACE=/tmp/sable.c8 build_pc/capture_menu_c8 0 16
+C8_TRACE=/tmp/lone.c8 build_pc/capture_menu_c8 1 16
+build_pc/bench_c8 /tmp/sable.c8 /tmp/lone.c8 --rounds 11 --exact
+```
+
+设备端可在已配置的播放器交叉构建目录显式构建 `bench_menu` 和 `bench_c8` 两个目标。
+`bench_c8` 默认写普通内存，加 `--drm /dev/dri/card0` 时写入独立的 8 bpp dumb BO。
+它记录清空颜色缓存后的首次全屏、同一全屏重复绘制、选框和列表滚动的线程 CPU 与墙钟时间。
+每次只解压一个 LVGL 分块，解压、像素验证和调色板初始化均在计时区间外。
+`--exact` 要求输出索引与录制时逐字节一致。`--nearest` 会在首次验证时额外对照穷举加权最近色。
 
 ### 电源键和触摸输入
 
@@ -62,9 +71,11 @@ graph TD
 关机框只接受真实 CH32 触摸下滑或物理按键3（SDL `Enter`）确认，以及新一次电源键按下取消；其他输入全部忽略。
 进入前已经按住的键或触摸必须先释放。关机入口统一显示对应设备的操作提示。
 
-播放态（spinner）忽略触摸滑动、轻触和长按，不再通过触摸打开干员列表、扩列图或菜单；原按钮快捷方式保留。
-其他页面 CH32 触摸按距离连续导航，轻触确认，长按返回；干员列表上长按拎起当前项，继续滑动移动，轻触落位保存，排序中再次长按也会保存退出。
-原按钮路径仍为按键1/2导航、3确认/长按排序、4返回。离开列表时保存正在调整的顺序。
+播放态轻触会请求当前 Spine 干员交互，滑动与长按保持在播放态，前景始终由干员 overlay 持有。
+菜单或弹窗可见时，屏幕右缘才显示触点和长按进度；收起 UI 时一起清除。
+菜单中上下滑动逐项导航，轻触确认，长按返回或取消编辑。物理按键 1/2 导航、3 确认、4 返回。
+普通确认和 USB 用途选择都在右侧触摸条旁纵向排列。确认框默认选中“取消”，USB 只显示当前可用的功能。
+上下滑动在首尾停住，轻触提交当前选择，长按向发起方返回拒绝。
 
 触摸驱动须提供 `BTN_TOUCH`、`ABS_X` 和 `ABS_MISC`，后者 bit0=位置有效、bit1=多点、bit2=取消。
 正常松手可以没有有效位置标志；异常释放、多点、丢帧、断连和动画期间输入会丢弃整次手势。
@@ -77,8 +88,7 @@ graph TD
 手势回放测试（不需要实板）：
 
 ```sh
-cc -std=c11 -Wall -Wextra -Werror -Isrc tests/test_input_gestures.c src/driver/input_gestures.c -o /tmp/epass-input-test
-/tmp/epass-input-test
+tests/run_spine_input_tests.sh build_pc
 ```
 
 实板仍须核验 PG10 上拉/电平、实际滑动方向和关机流程。构建与回放通过不代表已完成实板验证。

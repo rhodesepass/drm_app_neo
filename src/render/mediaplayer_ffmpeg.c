@@ -418,24 +418,73 @@ error:
     return -1;
 }
 
+static pthread_mutex_t play_gate = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int play_held;
+
+static int stop_playback(mediaplayer_t *mp);
+
+int mediaplayer_hold(mediaplayer_t *mp)
+{
+    int ret;
+    pthread_mutex_lock(&play_gate);
+    atomic_store(&play_held, 1);
+    ret = stop_playback(mp);
+    pthread_mutex_unlock(&play_gate);
+    return ret;
+}
+
+void mediaplayer_release(mediaplayer_t *mp)
+{
+    (void)mp;
+    pthread_mutex_lock(&play_gate);
+    atomic_store(&play_held, 0);
+    pthread_mutex_unlock(&play_gate);
+}
+
+bool mediaplayer_playback_held(const mediaplayer_t *mp)
+{
+    (void)mp;
+    return atomic_load(&play_held) != 0;
+}
+
 int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
 {
+    int ret;
     if (!mp || !file) {
         log_error("invalid params");
         return -1;
     }
 
+    pthread_mutex_lock(&play_gate);
+    if (atomic_load(&play_held)) {
+        pthread_mutex_unlock(&play_gate);
+        return -1;
+    }
     if (atomic_load(&mp->running)) {
+        pthread_mutex_unlock(&play_gate);
         log_error("mediaplayer is running");
         return -1;
     }
 
+    pthread_rwlock_wrlock(&mp->thread.rwlock);
     snprintf(mp->input_path, sizeof(mp->input_path), "%s", file);
+    pthread_rwlock_unlock(&mp->thread.rwlock);
 
-    return mp_prepare_and_spawn(mp);
+    ret = mp_prepare_and_spawn(mp);
+    pthread_mutex_unlock(&play_gate);
+    return ret;
 }
 
 int mediaplayer_stop(mediaplayer_t *mp)
+{
+    int ret;
+    pthread_mutex_lock(&play_gate);
+    ret = stop_playback(mp);
+    pthread_mutex_unlock(&play_gate);
+    return ret;
+}
+
+static int stop_playback(mediaplayer_t *mp)
 {
     int wait;
 
@@ -489,24 +538,35 @@ int mediaplayer_set_video(mediaplayer_t *mp, const char *path)
 
 int mediaplayer_start(mediaplayer_t *mp)
 {
+    int ret;
     if (!mp) {
         log_error("invalid params");
         return -1;
     }
 
+    pthread_mutex_lock(&play_gate);
+    if (atomic_load(&play_held)) {
+        pthread_mutex_unlock(&play_gate);
+        return -1;
+    }
     if (atomic_load(&mp->running)) {
+        pthread_mutex_unlock(&play_gate);
         log_warn("mediaplayer already running");
         return 0;
     }
 
     if (strlen(mp->video_path) == 0) {
+        pthread_mutex_unlock(&play_gate);
         log_error("no video path set");
         return -1;
     }
 
+    pthread_rwlock_wrlock(&mp->thread.rwlock);
     snprintf(mp->input_path, sizeof(mp->input_path), "%s", mp->video_path);
+    pthread_rwlock_unlock(&mp->thread.rwlock);
 
-    int ret = mp_prepare_and_spawn(mp);
+    ret = mp_prepare_and_spawn(mp);
+    pthread_mutex_unlock(&play_gate);
     if (ret != 0) {
         return ret;
     }

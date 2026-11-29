@@ -47,11 +47,51 @@ typedef struct {
     uint64_t samples[3][256];
     unsigned sample_count;
     bool finished;
+    enum { SPINE_DIRTY, SPINE_FIRST_FRAME, SPINE_RESTORE_FRAME, SPINE_RETRY_RESTORE } refresh;
     spine_playback_t playback;
 } spine_overlay_t;
 
 static spine_overlay_t state;
 static atomic_uint generation;
+
+static bool present(spine_overlay_t *s, bool enter){
+    overlay_t *o = s->overlay;
+    spine_c8_rect_t r = spine_c8_dirty(s->renderer);
+    bool restore = s->refresh == SPINE_RESTORE_FRAME || s->refresh == SPINE_RETRY_RESTORE;
+    if(s->refresh == SPINE_RETRY_RESTORE &&
+       drm_warpper_set_layer_pose(o->drm_warpper, DRM_WARPPER_LAYER_OVERLAY,
+                                  0, OVERLAY_HEIGHT, 0, true) != 0)
+        return false;
+    if(s->refresh != SPINE_DIRTY){
+        c8pal_write_range(0, spine_c8_palette(s->renderer), 255);
+        if(!c8pal_commit() && restore) return false;
+        r = (spine_c8_rect_t){0, 0, OVERLAY_WIDTH, OVERLAY_HEIGHT};
+    }
+    const uint8_t *pixels = spine_c8_pixels(s->renderer);
+    for(int y = r.y; y < r.y + r.h; y++)
+        memcpy((uint8_t *)o->overlay_buf.vaddr + (size_t)y * o->overlay_buf.pitch + r.x,
+               pixels + (size_t)y * OVERLAY_WIDTH + r.x, r.w);
+    if(restore){
+        if(!overlay_handoff_reveal_locked(o)){
+            s->refresh = SPINE_RETRY_RESTORE;
+            return false;
+        }
+    } else if(s->refresh != SPINE_DIRTY){
+        drm_warpper_set_layer_coord(o->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 0, enter ? OVERLAY_HEIGHT : 0);
+        drm_warpper_set_layer_alpha(o->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 255);
+        if(enter) layer_animation_ease_in_out_move(o->layer_animation, DRM_WARPPER_LAYER_OVERLAY,
+            0, OVERLAY_HEIGHT, 0, 0, s->params.duration > 0 ? s->params.duration : 1000000, 0);
+    }
+    s->refresh = SPINE_DIRTY;
+    return true;
+}
+
+bool overlay_spine_restore_locked(overlay_t *overlay){
+    if(!atomic_load(&state.active) || state.overlay != overlay) return true;
+    state.refresh = SPINE_RESTORE_FRAME;
+    if(state.finished && state.renderer) return present(&state, false);
+    return true;
+}
 
 static int frame_interval_us(void) {
     const char *value = getenv("EPASS_SPINE_FPS");
@@ -101,6 +141,7 @@ static void cleanup(spine_overlay_t *s) {
     prts_timer_cancel(s->overlay->overlay_timer_handle);
     spine_c8_close(s->renderer);
     s->renderer = NULL;
+    s->refresh = SPINE_DIRTY;
     s->overlay->overlay_timer_handle = 0;
 }
 
@@ -121,11 +162,6 @@ static void worker(void *userdata, int skipped) {
             cleanup(s); return;
         }
         if (o->request_abort) { cleanup(s); return; }
-        drm_warpper_set_layer_coord(o->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 0, OVERLAY_HEIGHT);
-        drm_warpper_set_layer_alpha(o->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 255);
-        c8pal_write_range(0, spine_c8_palette(s->renderer), 255);
-        c8pal_commit();
-        memset(o->overlay_buf.vaddr, 0, o->overlay_buf.size);
         s->start = s->report_start = spine_c8_now_us();
         if (s->params.spine_behavior) {
             spine_playback_config_t config = {.speed=s->params.spine_speed,
@@ -148,7 +184,10 @@ static void worker(void *userdata, int skipped) {
                  spine_c8_animation(s->renderer), (spine_c8_now_us()-before)/1000.,
                  spine_c8_animation_count(s->renderer), spine_c8_buffer_bytes(s->renderer));
     }
-    if (s->finished) return;
+    if (s->finished) {
+        if (!o->ui_owned && s->refresh != SPINE_DIRTY) present(s, false);
+        return;
+    }
     double now_seconds = spine_c8_now_us()/1000000.;
     float time = (now_seconds-s->start/1000000.) * s->params.spine_speed;
     bool loop = s->params.spine_loop;
@@ -171,7 +210,10 @@ static void worker(void *userdata, int skipped) {
         loop = s->playback.action == SPINE_IDLE;
     } else if (!loop && time >= spine_c8_duration(s->renderer)) {
         time = spine_c8_duration(s->renderer);
-        s->finished = true;
+    }
+    if(o->ui_owned){
+        publish_status(s, time, (unsigned)(uintptr_t)userdata);
+        return;
     }
     spine_c8_stats_t stats;
     if (spine_c8_render(s->renderer, time, loop, s->params.spine_scale,
@@ -179,12 +221,9 @@ static void worker(void *userdata, int skipped) {
         log_error("spine: rendering failed"); cleanup(s); return;
     }
     publish_status(s, time, (unsigned)(uintptr_t)userdata);
+    s->finished = !s->params.spine_behavior && !loop && time >= spine_c8_duration(s->renderer);
     uint64_t copy_start = spine_c8_now_us();
-    spine_c8_rect_t r = spine_c8_dirty(s->renderer);
-    const uint8_t *pixels = spine_c8_pixels(s->renderer);
-    for (int y = r.y; y < r.y+r.h; y++)
-        memcpy((uint8_t *)o->overlay_buf.vaddr+(size_t)y*o->overlay_buf.pitch+r.x,
-               pixels+(size_t)y*OVERLAY_WIDTH+r.x, r.w);
+    present(s, first);
     uint64_t copy = spine_c8_now_us()-copy_start;
     s->copy_us += copy;
     if (s->sample_count < 256) {
@@ -195,8 +234,6 @@ static void worker(void *userdata, int skipped) {
     s->geometry_us+=stats.geometry_us; s->raster_us+=stats.raster_us; s->clear_us+=stats.clear_us;
     s->rvv_spans+=stats.rvv_spans;
     s->skipped += skipped;
-    if (first) layer_animation_ease_in_out_move(o->layer_animation, DRM_WARPPER_LAYER_OVERLAY,
-            0, OVERLAY_HEIGHT, 0, 0, s->params.duration > 0 ? s->params.duration : 1000000, 0);
     uint64_t now = spine_c8_now_us();
     if (now-s->report_start >= 5000000) {
         for (int i=0;i<3;i++) qsort(s->samples[i],s->sample_count,sizeof(uint64_t),compare_us);
@@ -230,6 +267,7 @@ void overlay_spine_show(overlay_t *overlay, const olopinfo_params_t *params) {
     clear_control();
     memset(&state.playback, 0, sizeof(state.playback));
     state.finished = false;
+    state.refresh = SPINE_FIRST_FRAME;
     state.frames = state.pose_us = state.draw_us = state.copy_us = state.skipped = 0;
     state.geometry_us=state.raster_us=state.clear_us=state.rvv_spans=0;
     state.sample_count = 0;
@@ -245,6 +283,7 @@ void overlay_spine_show(overlay_t *overlay, const olopinfo_params_t *params) {
     } else atomic_store(&state.active, 1);
 }
 #else
+bool overlay_spine_restore_locked(overlay_t *overlay) { (void)overlay; return true; }
 void overlay_spine_show(overlay_t *overlay, const olopinfo_params_t *params) {
     (void)overlay; (void)params;
     clear_control();

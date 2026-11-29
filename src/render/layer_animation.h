@@ -3,6 +3,7 @@
 
 typedef struct {
     drm_warpper_t *drm_warpper;
+    unsigned generation[4];
 } layer_animation_t;
 
 typedef struct {
@@ -11,7 +12,8 @@ typedef struct {
     int16_t *yarr;
     int i;
     int step_count;
-    drm_warpper_t *drm_warpper;
+    layer_animation_t *animation;
+    unsigned generation;
 } layer_animation_move_data_t;
 
 typedef struct {
@@ -19,10 +21,12 @@ typedef struct {
     int16_t *alphaarr;
     int i;
     int step_count;
-    drm_warpper_t *drm_warpper;
+    layer_animation_t *animation;
+    unsigned generation;
 } layer_animation_fade_data_t;
 
 int layer_animation_init(layer_animation_t *layer_animation,drm_warpper_t *drm_warpper);
+void layer_animation_invalidate(layer_animation_t *animation, int layer_id);
 
 int layer_animation_fade_in(layer_animation_t *layer_animation,int layer_id,int duration,int delay);
 int layer_animation_fade_out(layer_animation_t *layer_animation,int layer_id,int duration,int delay);

@@ -1,6 +1,15 @@
 #pragma once
 #include "apps/apps_types.h"
 
-// 设备侧文件管理器：存 apps 句柄 (在 lvgl 起步时调一次)。
-// 实际挂载/聚焦走 ui_hook_filemanager_mount / ui_hook_filemanager_enter (screen_filemanager 调)。
 void filemanager_init(apps_t *apps);
+void filemanager_enter(void);
+void filemanager_leave(void);
+bool filemanager_poll(void);
+const char *filemanager_path(void);
+const char *filemanager_status(void);
+int filemanager_count(void);
+int filemanager_index(void);
+void filemanager_move(int step);
+const char *filemanager_name(int index, bool *directory);
+bool filemanager_open(void);
+bool filemanager_back(void);

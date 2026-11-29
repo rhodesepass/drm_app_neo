@@ -79,9 +79,10 @@ typedef struct {
 
     // 动态分配的干员列表（按需 realloc 扩容，上限 PRTS_OPERATORS_MAX）
     prts_operator_entry_t* operators;
+    pthread_mutex_t catalog_lock;
     int operator_capacity;
     int operator_count;
-    int operator_index;
+    atomic_int operator_index;
 
     FILE* parse_log_f;
 
@@ -110,6 +111,9 @@ int prts_operators_reserve(prts_t* prts, int need);
 
 void prts_request_set_operator(prts_t* prts,int operator_index);
 void prts_request_reload_assets(prts_t* prts);
+/* 停掉当前解码并挂起切换。卸盘前调用，避免再打开数据盘上的片。
+ * 之后的 prts_request_reload_assets 会解除挂起并按重扫结果开播。 */
+void prts_hold_playback(prts_t* prts);
 
 // 把 from 处干员移动到 to 处(仅改内存)。由 UI 线程在干员列表排序时直接调用。
 void prts_move_operator(prts_t* prts, int from, int to);

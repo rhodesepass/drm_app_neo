@@ -1,356 +1,267 @@
 #include "screen_oplist.h"
-
+#include "screen_catalog.h"
+#include "screen_common.h"
+#include "ui_screens/handoff.h"
+#include "ui_screens/screen_manager.h"
+#include "ui_screens/ui_backend.h"
+#include "ui_metrics.h"
+#include <stdio.h>
 #include <string.h>
 
-#include "screen_common.h"
-#include "screen_manager.h"
-#include "styles.h"
-#include "ui_backend.h"
-#include "ui_metrics.h"
+enum {
+    APP_ROWS = 5, OPERATOR_ROWS = 4, MAX_SLOTS = APP_ROWS + 2,
+    ROW_HEIGHT = 60, ROW_GAP = 2, ROW_STEP = ROW_HEIGHT + ROW_GAP, ICON_SIZE = 36,
+};
 
-// 干员列表：焦点驱动的虚拟滚动 —— 只建 UI_OPLIST_VISIBLE_SLOTS 个槽位循环复用，
-// 不随干员数线性增长 (弱端省 RAM)。移植自原 actions_oplist.c。
 typedef struct {
-    lv_obj_t *cont;     // 槽位外层(决定行高/间距)
-    lv_obj_t *btn;      // 可聚焦按钮
-    lv_obj_t *logo;
-    lv_obj_t *name;
-    lv_obj_t *desc;
-    lv_obj_t *sd;
-    lv_obj_t *res; // 分辨率角标 (SD 上方)
-    int       op_index; // 当前绑定干员，-1=空
-} oplist_slot_t;
+    lv_obj_t *row, *icon, *name, *mark;
+} catalog_slot_t;
 
-static struct {
-    lv_obj_t     *scroll;   // 滚动容器(承载所有槽位)
-    lv_obj_t     *menu_btn;
-    lv_obj_t     *refresh_btn;
-    oplist_slot_t slots[UI_OPLIST_VISIBLE_SLOTS];
-    int           total;
-    int           visible_start;
-    bool          scroll_guard; // 防焦点->滚动->焦点 递归
-} self;
+typedef struct {
+    bool applications, selection_pending;
+    int selected, first, visible, count, playing;
+    int states[MAX_SLOTS];
+    uint32_t last_poll;
+    catalog_slot_t slots[MAX_SLOTS];
+    lv_obj_t *track, *icon, *title, *desc, *meta, *counter;
+} catalog_t;
 
-// 排序模式：长按确定"拎起"当前干员，左右键在列表里上下移动，短按确定/ESC 落位。
-// 被拎起的项靠 group editing 态下聚焦项自动进入的 LV_STATE_EDITED 高亮，随移动自动跟随。
-static bool s_reorder_active = false;
-static int  s_reorder_op     = -1;
+static catalog_t operators, apps;
+static int remembered[2] = { -1, 0 };
 
-static void update_visible_range(int new_start);
-static void refocus_op(int op_index);
+typedef struct {
+    const char *name, *desc, *icon, *format, *version, *kind;
+    bool sd;
+    ui_app_state_t state;
+    ui_op_entry_t op;
+} entry_t;
 
-static void on_menu(lv_event_t *e)    { (void)e; screen_show(SCREEN_MAINMENU); }
-static void on_refresh(lv_event_t *e)
+static bool get_entry(bool applications, int index, entry_t *entry)
 {
-    (void)e;
-    ui_backend_oplist_refresh();
-    screen_show(SCREEN_SPINNER);
-}
-
-static void refocus_op(int op_index)
-{
-    for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++)
-        if (self.slots[i].op_index == op_index) { lv_group_focus_obj(self.slots[i].btn); return; }
-}
-
-static void build_group(int focus_op);
-
-// 排序模式下：让导航 group 只留"当前显示 s_reorder_op 的槽"，LVGL 焦点无处可移
-// (方向键交给 screens_handle_key 做移动)；被拎项打 USER_1 高亮。
-static void reorder_focus_picked(void)
-{
-    lv_group_t *g = screens_group();
-    if (!g) return;
-    lv_group_remove_all_objs(g);
-    for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++)
-        lv_obj_remove_state(self.slots[i].btn, LV_STATE_USER_1);
-    for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++) {
-        if (self.slots[i].op_index == s_reorder_op) {
-            lv_group_add_obj(g, self.slots[i].btn);
-            lv_group_focus_obj(self.slots[i].btn);
-            lv_obj_add_state(self.slots[i].btn, LV_STATE_USER_1);
-            lv_obj_scroll_to_view_recursive(self.slots[i].btn, LV_ANIM_OFF);
-            break;
-        }
+    if (applications) {
+        ui_app_entry_t e;
+        if (!ui_backend_applist_get(index, &e)) return false;
+        *entry = (entry_t){.name=e.name, .desc=e.desc, .icon=e.logo_path, .version=e.version,
+                          .kind=e.kind, .sd=e.sd, .state=e.state};
+    } else {
+        if (!ui_backend_oplist_get(index, &entry->op)) return false;
+        entry->name = entry->op.name;
+        entry->desc = entry->op.desc;
+        entry->icon = entry->op.logo_path;
+        entry->format = entry->op.res;
+        entry->sd = entry->op.sd;
+        entry->state = UI_APP_STOPPED;
     }
+    return true;
 }
 
-static void reorder_enter(int op_index)
+static bool set_text(lv_obj_t *obj, const char *text)
 {
-    s_reorder_active = true;
-    s_reorder_op = op_index;
-    reorder_focus_picked();
+    if (!strcmp(lv_label_get_text(obj), text)) return false;
+    lv_label_set_text(obj, text);
+    return true;
 }
 
-static void reorder_exit(bool save)
+static void set_icon(lv_obj_t *icon, const char *path)
 {
-    for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++)
-        lv_obj_remove_state(self.slots[i].btn, LV_STATE_USER_1);
-    int op = s_reorder_op;
-    s_reorder_active = false;
-    s_reorder_op = -1;
-    build_group(op);              // 恢复完整导航 group，焦点停在落位的干员
-    if (save) ui_backend_oplist_save_order();
-}
-
-bool screen_oplist_is_reordering(void) { return s_reorder_active; }
-void screen_oplist_exit_reorder(bool save) { if (s_reorder_active) reorder_exit(save); }
-
-bool screen_oplist_touch_longpress(void)
-{
-    if (screens_current() != SCREEN_OPLIST) return false;
-    if (s_reorder_active) {
-        reorder_exit(true);
-        return true;
-    }
-    lv_obj_t *focused = lv_group_get_focused(screens_group());
-    for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++) {
-        if (self.slots[i].btn == focused && self.slots[i].op_index >= 0) {
-            reorder_enter(self.slots[i].op_index);
-            return true;
-        }
-    }
-    return false;
-}
-
-// 排序模式下方向键：把被拎干员上移(LEFT)/下移(RIGHT)一格。由 screen_manager 调用。
-void screen_oplist_reorder_move(uint32_t key)
-{
-    if (!s_reorder_active) return;
-    int from = s_reorder_op;
-    int to;
-    if (key == LV_KEY_LEFT)       to = from - 1;
-    else if (key == LV_KEY_RIGHT) to = from + 1;
-    else return;
-    if (to < 0 || to >= self.total) return;
-
-    ui_backend_oplist_move(from, to);
-    s_reorder_op = to;
-
-    self.scroll_guard = true;
-    if (to < self.visible_start)
-        update_visible_range(to);
-    else if (to >= self.visible_start + UI_OPLIST_VISIBLE_SLOTS)
-        update_visible_range(to - UI_OPLIST_VISIBLE_SLOTS + 1);
-    else
-        update_visible_range(self.visible_start); // 窗口不变但数组顺序变了，仍需重刷内容
-    reorder_focus_picked();
-    self.scroll_guard = false;
-}
-
-static void slot_click_cb(lv_event_t *e)
-{
-    oplist_slot_t *s = (oplist_slot_t *)lv_event_get_user_data(e);
-    if (s->op_index < 0) return;
-    if (s_reorder_active) {           // 排序模式下短按确定 = 落位提交
-        reorder_exit(true);
+    if (!path || !*path) {
+        lv_obj_add_flag(icon, LV_OBJ_FLAG_HIDDEN);
         return;
     }
-    lv_obj_remove_state(s->btn, LV_STATE_PRESSED);
-    ui_backend_oplist_select(s->op_index);
-    screen_show(SCREEN_SPINNER);
+    const char *old = lv_image_get_src(icon);
+    if (!old || strcmp(old, path)) lv_image_set_src(icon, path);
+    lv_obj_remove_flag(icon, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void slot_longpress_cb(lv_event_t *e)
+static lv_obj_t *make_icon(lv_obj_t *parent, int x, int y, int size)
 {
-    oplist_slot_t *s = (oplist_slot_t *)lv_event_get_user_data(e);
-    if (s->op_index < 0 || s_reorder_active) return;
-    reorder_enter(s->op_index);
+    lv_obj_t *icon = lv_image_create(parent);
+    lv_obj_set_pos(icon, S(x), S(y));
+    lv_obj_set_size(icon, S(size), S(size));
+    lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CONTAIN);
+    return icon;
 }
 
-static void slot_focus_cb(lv_event_t *e)
+static void translate(void *obj, int32_t y)
 {
-    if (self.scroll_guard) return;
-    oplist_slot_t *s = (oplist_slot_t *)lv_event_get_user_data(e);
-    int slot_idx = (int)(s - self.slots);
-    if (s->op_index < 0) return;
+    lv_obj_set_style_translate_y(obj, y, 0);
+}
 
-    // 焦点贴近顶/底且越界则滑窗 ±1，滑后保持焦点在同一干员。
-    // update_visible_range() 会重写所有槽的 op_index(含 s 自己)，故必须先把
-    // 当前干员存下来再滑窗——直接读 s->op_index 拿到的是滑窗后的新干员，
-    // 焦点会钉死在原槽位，一次按键推进两格。
-    int focus_op = s->op_index;
-    if (slot_idx <= 1 && self.visible_start > 0) {
-        self.scroll_guard = true;
-        update_visible_range(self.visible_start - 1);
-        refocus_op(focus_op);
-        self.scroll_guard = false;
-    } else if (slot_idx >= UI_OPLIST_VISIBLE_SLOTS - 2 &&
-               self.visible_start + UI_OPLIST_VISIBLE_SLOTS < self.total) {
-        self.scroll_guard = true;
-        update_visible_range(self.visible_start + 1);
-        refocus_op(focus_op);
-        self.scroll_guard = false;
+static void refresh(catalog_t *s, bool animate)
+{
+    int count_available = s->applications ? ui_backend_applist_count() : ui_backend_oplist_count();
+    if (count_available < 0) return;
+    s->selection_pending = false;
+    s->count = count_available;
+    s->playing = s->applications ? -1 : ui_backend_oplist_current();
+    if (s->selected >= s->count) s->selected = s->count - 1;
+    if (s->selected < 0) s->selected = 0;
+    remembered[s->applications] = s->selected;
+    int first = s->selected - (s->visible - 1) / 2;
+    if (first > s->count - s->visible) first = s->count - s->visible;
+    if (first < 0) first = 0;
+    int old_first = s->first;
+    s->first = first;
+    for (int i = 0; i < s->visible + 2; i++) {
+        int idx = first + i - 1;
+        catalog_slot_t *slot = &s->slots[i];
+        entry_t e;
+        if (idx < 0 || idx >= s->count || !get_entry(s->applications, idx, &e)) {
+            lv_obj_add_flag(slot->row, LV_OBJ_FLAG_HIDDEN);
+            s->states[i] = -1;
+            continue;
+        }
+        lv_obj_remove_flag(slot->row, LV_OBJ_FLAG_HIDDEN);
+        set_icon(slot->icon, e.icon);
+        hf_row_selected(slot->row, idx == s->selected);
+        s->states[i] = e.state;
+        bool marked = s->applications ? e.state == UI_APP_BG : s->playing == idx;
+        int name_width = marked ? (s->applications ? 104 : 146) : 150;
+        bool resized = lv_obj_get_style_width(slot->name, 0) != S(name_width);
+        if (resized) lv_obj_set_width(slot->name, S(name_width));
+        if (set_text(slot->name, e.name) || resized)
+            hf_center_label(slot->name, 54, ROW_HEIGHT / 2);
+        lv_obj_set_flag(slot->mark, LV_OBJ_FLAG_HIDDEN, !marked);
     }
-
-    // 焦点入可见区自己瞬移(不带 LVGL 默认的平滑滚动动画)：弱端逐帧重绘那段太卡。
-    lv_group_t *g = screens_group();
-    lv_obj_t *foc = g ? lv_group_get_focused(g) : NULL;
-    if (foc) lv_obj_scroll_to_view_recursive(foc, LV_ANIM_OFF);
-}
-
-static void make_slot(int i)
-{
-    oplist_slot_t *s = &self.slots[i];
-
-    s->cont = lv_obj_create(self.scroll);
-    lv_obj_set_size(s->cont, lv_pct(97), S(UI_OPLIST_ITEM_HEIGHT));
-    lv_obj_set_style_pad_all(s->cont, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_border_width(s->cont, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_opa(s->cont, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_clear_flag(s->cont, LV_OBJ_FLAG_SCROLLABLE);
-    add_style_op_entry(s->cont);
-
-    s->btn = lv_button_create(s->cont);
-    lv_obj_set_size(s->btn, lv_pct(100), lv_pct(100));
-    add_style_op_btn(s->btn);
-    // 选中改到 SHORT_CLICKED(松开触发)，给长按让路：长按=进排序模式，短按=选中/落位
-    lv_obj_add_event_cb(s->btn, slot_click_cb, LV_EVENT_SHORT_CLICKED, s);
-    lv_obj_add_event_cb(s->btn, slot_longpress_cb, LV_EVENT_LONG_PRESSED, s);
-    lv_obj_add_event_cb(s->btn, slot_focus_cb, LV_EVENT_FOCUSED, s);
-    lv_obj_remove_flag(s->btn, LV_OBJ_FLAG_SCROLL_ON_FOCUS); // 关默认动画滚动，改由 focus cb 无动画滚
-
-    // 排序模式"拎起"高亮：被拎的槽打 USER_1 —— 整块换醒目橙底，
-    // 与普通(灰底)/焦点(青底)明显拉开，一眼看出该项正处于"可上下移动"状态。
-    lv_obj_set_style_bg_color(s->btn, lv_color_hex(0xF07000), LV_PART_MAIN | LV_STATE_USER_1);
-    lv_obj_set_style_bg_opa(s->btn, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_USER_1);
-
-    s->logo = lv_image_create(s->btn);
-    lv_obj_set_pos(s->logo, 0, 0);
-    lv_obj_set_size(s->logo, S(64), S(64));
-    lv_image_set_inner_align(s->logo, LV_IMAGE_ALIGN_STRETCH);
-
-    s->name = lv_label_create(s->btn);
-    lv_obj_set_pos(s->name, S(68), 0);
-    lv_obj_set_size(s->name, S(232), S(32)); // LONG_DOT 要固定高度才会截断，否则退化成换行
-    lv_label_set_long_mode(s->name, LV_LABEL_LONG_DOT);
-    add_style_label_large(s->name);
-
-    s->desc = lv_label_create(s->btn);
-    lv_obj_set_pos(s->desc, S(68), S(32));
-    lv_obj_set_size(s->desc, S(213), S(32));
-    lv_label_set_long_mode(s->desc, LV_LABEL_LONG_DOT);
-    add_style_label_small(s->desc);
-
-    // res 在上、sd 在下，竖直堆叠。角标加了上下 padding 变高，两者需拉开间距避免重叠。
-    s->sd = lv_label_create(s->btn);
-    lv_obj_set_pos(s->sd, S(281), S(52));
-    add_style_sd_flag(s->sd);
-    lv_label_set_text(s->sd, "数据");
-
-    s->res = lv_label_create(s->btn);
-    lv_obj_set_pos(s->res, S(281), S(26));
-    add_style_res_flag(s->res);
-
-    s->op_index = -1;
-}
-
-static void update_slot_content(int i, int op_idx)
-{
-    oplist_slot_t *s = &self.slots[i];
-    ui_op_entry_t e;
-    if (!ui_backend_oplist_get(op_idx, &e)) return;
-    lv_label_set_text(s->name, e.name);
-    lv_label_set_text(s->desc, e.desc);
-    if (e.logo_path) lv_image_set_src(s->logo, e.logo_path);
-    if (e.sd) lv_obj_remove_flag(s->sd, LV_OBJ_FLAG_HIDDEN);
-    else      lv_obj_add_flag(s->sd, LV_OBJ_FLAG_HIDDEN);
-    if (e.res) {
-        lv_label_set_text(s->res, e.res);
-        lv_obj_remove_flag(s->res, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(s->res, LV_OBJ_FLAG_HIDDEN);
+    if (first != old_first || !animate) {
+        int32_t offset = lv_obj_get_style_translate_y(s->track, 0) + S((first - old_first) * ROW_STEP);
+        lv_anim_delete(s->track, translate);
+        if (animate && offset) {
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, s->track);
+            lv_anim_set_exec_cb(&a, translate);
+            lv_anim_set_values(&a, LV_CLAMP(-S(ROW_STEP), offset, S(ROW_STEP)), 0);
+            lv_anim_set_duration(&a, 160);
+            lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+            lv_anim_start(&a);
+        } else translate(s->track, 0);
     }
-    s->op_index = op_idx;
+    char count[40], meta[160];
+    snprintf(count, sizeof(count), "%02d / %02d", s->count ? s->selected + 1 : 0, s->count);
+    set_text(s->counter, count);
+    entry_t e;
+    if (!s->count || !get_entry(s->applications, s->selected, &e)) {
+        set_icon(s->icon, NULL);
+        set_text(s->title, s->applications ? "没有应用" : "没有干员");
+        hf_center_label(s->title, 66, 34);
+        set_text(s->desc, s->applications ? "请将应用安装到 /app/" : "请将干员素材放入 /assets/");
+        set_text(s->meta, "");
+        return;
+    }
+    set_icon(s->icon, e.icon);
+    set_text(s->title, e.name);
+    hf_center_label(s->title, 66, 34);
+    set_text(s->desc, e.desc);
+    if (s->applications)
+        snprintf(meta, sizeof(meta), "版本 %s   %s · %s   %s", e.version, e.kind,
+                 e.state == UI_APP_BG ? "运行中" : "未运行", e.sd ? "SD 卡" : "NAND");
+    else
+        snprintf(meta, sizeof(meta), "%s   %s", e.format ? e.format : "未知分辨率", e.sd ? "SD 卡" : "NAND");
+    set_text(s->meta, meta);
 }
 
-static void update_visible_range(int new_start)
+static void loaded(lv_event_t *event)
 {
-    if (new_start < 0) new_start = 0;
-    int max_start = self.total - UI_OPLIST_VISIBLE_SLOTS;
-    if (max_start < 0) max_start = 0;
-    if (new_start > max_start) new_start = max_start;
-    self.visible_start = new_start;
+    catalog_t *s = lv_event_get_user_data(event);
+    lv_group_remove_all_objs(screens_group());
+    refresh(s, false);
+}
 
-    for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++) {
-        int op_idx = new_start + i;
-        if (op_idx < self.total) {
-            update_slot_content(i, op_idx);
-            lv_obj_remove_flag(self.slots[i].cont, LV_OBJ_FLAG_HIDDEN);
+lv_obj_t *catalog_create(bool applications)
+{
+    catalog_t *s = applications ? &apps : &operators;
+    *s = (catalog_t){.applications=applications, .visible=applications ? APP_ROWS : OPERATOR_ROWS,
+                     .selected=remembered[applications]};
+    if (s->selected < 0) s->selected = ui_backend_oplist_current();
+    lv_obj_t *root = ui_screen_root_bare();
+    lv_obj_t *window = lv_obj_create(root);
+    lv_obj_remove_style_all(window);
+    lv_obj_remove_flag(window, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_pos(window, S(132), S(72));
+    lv_obj_set_size(window, S(216), S(s->visible * ROW_STEP - ROW_GAP));
+    s->track = lv_obj_create(window);
+    lv_obj_remove_style_all(s->track);
+    lv_obj_remove_flag(s->track, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_y(s->track, -S(ROW_STEP));
+    lv_obj_set_size(s->track, S(216), S((s->visible + 2) * ROW_STEP));
+    for (int i = 0; i < s->visible + 2; i++) {
+        catalog_slot_t *slot = &s->slots[i];
+        slot->row = hf_row(s->track, 0, i * ROW_STEP, 216, ROW_HEIGHT);
+        slot->icon = make_icon(slot->row, 10, (ROW_HEIGHT - ICON_SIZE) / 2, ICON_SIZE);
+        slot->name = hf_label(slot->row, 54, 0, 150, UI_FONT_BODY, "");
+        lv_obj_set_height(slot->name, S(32));
+        lv_label_set_long_mode(slot->name, LV_LABEL_LONG_DOT);
+        if (applications) {
+            slot->mark = hf_label(slot->row, 166, 0, 44, UI_FONT_META, "运行中");
+            lv_obj_set_style_text_color(slot->mark, hf_color(UI_C_INFO), 0);
+            lv_obj_set_style_text_align(slot->mark, LV_TEXT_ALIGN_RIGHT, 0);
+            hf_center_label(slot->mark, 166, ROW_HEIGHT / 2);
         } else {
-            lv_obj_add_flag(self.slots[i].cont, LV_OBJ_FLAG_HIDDEN);
-            self.slots[i].op_index = -1;
+            slot->mark = hf_corner_icon(slot->row, LV_SYMBOL_PLAY);
         }
     }
-}
-
-// 重建导航 group：仅可见槽 + 底部按钮，关 wrap，聚焦 focus_op 对应干员。
-static void build_group(int focus_op)
-{
-    lv_group_t *g = screens_group();
-    if (!g) return;
-    lv_group_remove_all_objs(g);
-    lv_group_set_wrap(g, false);
-    lv_group_set_editing(g, false);
-
-    if (self.total > 0 &&
-        (focus_op < self.visible_start || focus_op >= self.visible_start + UI_OPLIST_VISIBLE_SLOTS)) {
-        update_visible_range(focus_op);
-    }
-
-    for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++)
-        if (self.slots[i].op_index >= 0) lv_group_add_obj(g, self.slots[i].btn);
-    lv_group_add_obj(g, self.refresh_btn);
-    lv_group_add_obj(g, self.menu_btn);
-    add_style_focus(self.refresh_btn);
-    add_style_focus(self.menu_btn);
-
-    refocus_op(focus_op);
-}
-
-// 进屏时重建导航 group，聚焦当前干员。
-static void on_load_start(lv_event_t *e)
-{
-    if (lv_event_get_code(e) != LV_EVENT_SCREEN_LOAD_START) return;
-    if (!screens_group()) return;
-    s_reorder_active = false;  // 进屏一律非排序态
-    s_reorder_op = -1;
-    build_group(ui_backend_oplist_current());
-}
-
-lv_obj_t *screen_oplist_create(void)
-{
-    memset(&self, 0, sizeof(self));
-    lv_obj_t *root = ui_screen_root_bare();
-    ui_header(root, "干员列表");
-
-    self.total = ui_backend_oplist_count();
-
-    if (self.total == 0) {
-        lv_obj_t *empty = lv_label_create(root);
-        lv_obj_set_pos(empty, S(60), S(150));
-        add_style_label_large(empty);
-        lv_label_set_text(empty, "暂无干员素材\n请放入 /assets");
-    } else {
-        self.scroll = lv_obj_create(root);
-        lv_obj_set_pos(self.scroll, S(14), S(40));
-        lv_obj_set_size(self.scroll, S(332), S(280));
-        lv_obj_set_flex_flow(self.scroll, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_scroll_dir(self.scroll, LV_DIR_VER);
-        lv_obj_set_style_pad_all(self.scroll, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-        // 主题 card 默认给了按 DPI 算的 pad_row(不走 S()，两档同像素)，会盖过条目自己的
-        // margin_top，导致间距不随分辨率缩放。清零，间距全由 op_entry 的 margin_top(S(5)) 定。
-        lv_obj_set_style_pad_row(self.scroll, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-        lv_obj_set_style_border_width(self.scroll, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-        lv_obj_set_style_bg_opa(self.scroll, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-
-        for (int i = 0; i < UI_OPLIST_VISIBLE_SLOTS; i++) make_slot(i);
-        update_visible_range(0);
-    }
-
-    self.refresh_btn = ui_text_button(root, 17, 327, 159, 51, UI_SEM_SUCCESS, "刷新列表", on_refresh);
-    self.menu_btn    = ui_text_button(root, 187, 327, 157, 51, UI_SEM_DEFAULT, "主菜单", on_menu);
-
-    lv_obj_add_event_cb(root, on_load_start, LV_EVENT_SCREEN_LOAD_START, NULL);
+    lv_obj_t *brief = hf_panel(root, 12, 452, 336, 168, ui_theme_is_dark() ? 225 : 245);
+    s->icon = make_icon(brief, 15, 14, 40);
+    s->title = hf_label(brief, 66, 0, 251, UI_FONT_HEAD, "");
+    lv_obj_set_height(s->title, S(36));
+    lv_label_set_long_mode(s->title, LV_LABEL_LONG_DOT);
+    s->desc = hf_label(brief, 15, 62, 302, UI_FONT_BODY, "");
+    lv_obj_set_height(s->desc, S(62));
+    lv_label_set_long_mode(s->desc, LV_LABEL_LONG_DOT);
+    s->meta = hf_label(brief, 15, 135, 230, UI_FONT_META, "");
+    lv_obj_set_height(s->meta, S(20));
+    lv_label_set_long_mode(s->meta, LV_LABEL_LONG_DOT);
+    s->counter = hf_label(brief, 252, 135, 66, UI_FONT_META, "");
+    lv_obj_set_style_text_align(s->counter, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_add_event_cb(root, loaded, LV_EVENT_SCREEN_LOAD_START, s);
     return root;
 }
+
+bool catalog_key(bool applications, uint32_t key)
+{
+    catalog_t *s = applications ? &apps : &operators;
+    if (key == LV_KEY_ESC) screen_show(SCREEN_MAINMENU);
+    else if (key == LV_KEY_ENTER) {
+        if (!s->count) return true;
+        if (applications) {
+            if (!ui_backend_applist_select(s->selected)) return true;
+        } else {
+            if (s->selected >= ui_backend_oplist_count()) return true;
+            ui_backend_oplist_select(s->selected);
+        }
+        screen_show(SCREEN_SPINNER);
+    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
+        int next = s->selected + (key == LV_KEY_RIGHT ? 1 : -1);
+        if (next >= 0 && next < s->count) {
+            s->selected = next;
+            remembered[applications] = next;
+            s->selection_pending = true;
+        }
+    } else return false;
+    return true;
+}
+
+void catalog_tick(bool applications)
+{
+    catalog_t *s = applications ? &apps : &operators;
+    /* 一次滑动可在同一轮输入中跨过多项，只排版最后选中的窗口。 */
+    if (s->selection_pending) {
+        refresh(s, true);
+        return;
+    }
+    if (lv_tick_elaps(s->last_poll) < 300) return;
+    s->last_poll = lv_tick_get();
+    bool changed = s->count != (applications ? ui_backend_applist_count() : ui_backend_oplist_count());
+    if (!applications) changed |= s->playing != ui_backend_oplist_current();
+    else for (int i = 0; i < s->visible + 2 && !changed; i++) {
+        ui_app_entry_t e;
+        if (ui_backend_applist_get(s->first + i - 1, &e))
+            changed = s->states[i] != (int)e.state;
+    }
+    if (changed) refresh(s, false);
+}
+
+lv_obj_t *screen_oplist_create(void) { return catalog_create(false); }
+void screen_oplist_tick(void) { catalog_tick(false); }
+bool screen_oplist_key(uint32_t key) { return catalog_key(false, key); }

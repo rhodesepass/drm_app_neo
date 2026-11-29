@@ -33,6 +33,7 @@ extern void ui_backend_dispimg_rescan(void);
 static screen_id_t map_screen(curr_screen_t s)
 {
     switch (s) {
+        case curr_screen_t_SCREEN_ABOUT: return SCREEN_ABOUT;
         case curr_screen_t_SCREEN_MAINMENU:   return SCREEN_MAINMENU;
         case curr_screen_t_SCREEN_OPLIST:     return SCREEN_OPLIST;
         case curr_screen_t_SCREEN_SYSINFO:    return SCREEN_SYSINFO;
@@ -50,6 +51,7 @@ static screen_id_t map_screen(curr_screen_t s)
 static curr_screen_t unmap_screen(screen_id_t s)
 {
     switch (s) {
+        case SCREEN_ABOUT: return curr_screen_t_SCREEN_ABOUT;
         case SCREEN_MAINMENU:   return curr_screen_t_SCREEN_MAINMENU;
         case SCREEN_OPLIST:     return curr_screen_t_SCREEN_OPLIST;
         case SCREEN_SYSINFO:    return curr_screen_t_SCREEN_SYSINFO;
@@ -61,6 +63,9 @@ static curr_screen_t unmap_screen(screen_id_t s)
         case SCREEN_CONFIRM:    return curr_screen_t_SCREEN_CONFIRM;
         case SCREEN_APPLIST:    return curr_screen_t_SCREEN_APPLIST;
         case SCREEN_USBSELECT:  return curr_screen_t_SCREEN_USBSELECT;
+        // 密钥维护挂在设置下面，IPC 屏号不另开一档。
+        case SCREEN_FIDO:       return curr_screen_t_SCREEN_SETTINGS;
+        case SCREEN_MAINTAIN:   return curr_screen_t_SCREEN_SETTINGS;
         default:                return curr_screen_t_SCREEN_MAINMENU;
     }
 }
@@ -236,7 +241,6 @@ static lv_timer_t *s_confirm_timer;
 
 static void proceed_format_sd(void) { ui_hook_format_sd(); }
 static atomic_bool s_shutdown_pending;
-static void proceed_shutdown(void)  { g_running = 0; g_exitcode = EXITCODE_SHUTDOWN; }
 static void cancel_shutdown(void) { atomic_store(&s_shutdown_pending, false); }
 
 void ui_confirm(ui_confirm_type_t type)
@@ -257,7 +261,7 @@ static void confirm_timer_cb(lv_timer_t *t)
     if (type == UI_CONFIRM_TYPE_FORMAT_SD_CARD)
         screen_confirm_show("确定格式化数据盘吗？", proceed_format_sd);
     else if (type == UI_CONFIRM_TYPE_SHUTDOWN)
-        screen_confirm_show_shutdown(proceed_shutdown, cancel_shutdown);
+        screen_confirm_show_shutdown(NULL, cancel_shutdown);
 }
 
 // ================= 切屏 / 显图 / 查询 (供 IPC) =================
@@ -278,10 +282,7 @@ bool          ui_is_hidden(void)          { return screens_current() == SCREEN_S
 
 // ================= 平台钩子强符号 (覆盖 screen_manager 的弱默认) =================
 void ui_hook_shutdown_request(void) { ui_confirm(UI_CONFIRM_TYPE_SHUTDOWN); }
-void ui_hook_displayimg_key(uint32_t key) { ui_backend_displayimg_key(key); }
-void ui_hook_restart(void)     { g_running = 0; g_exitcode = EXITCODE_RESTART_APP; }
 void ui_hook_format_sd(void)   { g_running = 0; g_exitcode = EXITCODE_FORMAT_SD_CARD; }
-void ui_hook_srgn_config(void) { g_running = 0; g_exitcode = EXITCODE_SRGN_CONFIG; }
 
 // ================= 生命周期 =================
 void ui_services_init(void)

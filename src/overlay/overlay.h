@@ -34,6 +34,11 @@ typedef struct {
     buffer_object_t overlay_buf;
 
     overlay_worker_t worker;
+    pthread_mutex_t foreground_lock;
+    pthread_cond_t worker_done;
+    bool ui_owned;
+    unsigned foreground_generation;
+    struct olopinfo_params *opinfo;
 
     prts_timer_handle_t overlay_timer_handle;
 
@@ -49,6 +54,9 @@ int load_img_assets(char *image_path, uint32_t** addr,int* w,int* h);
 uint64_t get_us(void);
 int overlay_init(overlay_t* overlay,drm_warpper_t* drm_warpper,layer_animation_t* layer_animation);
 int overlay_destroy(overlay_t* overlay);
+bool overlay_ui_acquire(overlay_t *overlay);
+bool overlay_ui_release(overlay_t *overlay);
+bool overlay_handoff_reveal_locked(overlay_t *overlay);
 
 void overlay_worker_schedule(overlay_t* overlay,void (*func)(void *userdata,int skipped_frames),void* userdata);
 void overlay_worker_schedule_latest(overlay_t* overlay,void (*func)(void *userdata,int skipped_frames),void* userdata);
