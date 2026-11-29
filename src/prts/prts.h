@@ -85,6 +85,7 @@ typedef struct {
     atomic_int operator_index;
 
     FILE* parse_log_f;
+    atomic_bool startup_no_assets_warning_pending;
 
     // 上次发生干员切换的时机
     uint64_t last_switch_time;
@@ -96,6 +97,10 @@ typedef struct {
     // 片源丢失(SD 拔出致 mediaplayer 停播)后挂起:停自动/请求切换,
     // 等 mdev 触发 RELOAD_ASSETS 重开
     atomic_int suspended;
+
+    // 格式化卸盘期间为 1。分区重扫触发的 reload 不能解开挂起，
+    // 调用方准备好再重扫时清掉。
+    atomic_int reload_suppressed;
 
     // 解码失败告警去重:DECODER_ERROR 位会一直留到下一次 play,不去重则每个
     // tick 弹一次。切干员时清零,让下一个坏素材还能弹。
@@ -112,8 +117,10 @@ int prts_operators_reserve(prts_t* prts, int need);
 void prts_request_set_operator(prts_t* prts,int operator_index);
 void prts_request_reload_assets(prts_t* prts);
 /* 停掉当前解码并挂起切换。卸盘前调用，避免再打开数据盘上的片。
- * 之后的 prts_request_reload_assets 会解除挂起并按重扫结果开播。 */
+ * 期间到来的 prts_request_reload_assets 会被丢掉（分区重扫的 hotplug）。
+ * prts_resume_playback 之后的那次才会解开挂起并开播。 */
 void prts_hold_playback(prts_t* prts);
+void prts_resume_playback(prts_t* prts);
 
 // 把 from 处干员移动到 to 处(仅改内存)。由 UI 线程在干员列表排序时直接调用。
 void prts_move_operator(prts_t* prts, int from, int to);

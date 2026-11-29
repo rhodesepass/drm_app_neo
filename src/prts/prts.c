@@ -234,6 +234,8 @@ static void schedule_video_and_transitions_end_cb(void* userdata,bool is_last){
         next_state = PRTS_STATE_INTRO;
     }
     else if(prts->state == PRTS_STATE_TRANSITION_LOOP){
+        if(atomic_exchange(&prts->startup_no_assets_warning_pending, false))
+            ui_warning(UI_WARNING_NO_ASSETS);
         // 排期opinfo
         if(target_operator->opinfo_params.type != OPINFO_TYPE_NONE && g_settings.ctrl_word.no_overlay_block == 0){
             schedule_opinfo(prts, target_operator);
@@ -591,6 +593,7 @@ static void prts_reload_assets(prts_t* prts,bool is_first_load) {
     atomic_store(&prts->is_auto_switch_blocked,1);
     pthread_mutex_lock(&prts->catalog_lock);
 
+    atomic_store(&prts->startup_no_assets_warning_pending, false);
     if(!is_first_load){
         memcpy(&operator_uuid_before, &prts->operators[prts->operator_index].uuid, sizeof(uuid_t));
         // entry 即将释放/重建，先停掉可能还持着旧 opinfo_params 指针的 overlay worker，
@@ -623,15 +626,21 @@ static void prts_reload_assets(prts_t* prts,bool is_first_load) {
 
     if(prts->operator_count == 0){
         log_warn("no assets loaded, using fallback");
-        ui_warning(UI_WARNING_NO_ASSETS);
         if(prts_operators_reserve(prts, 1) != 0){
+            ui_warning(UI_WARNING_NO_ASSETS);
             log_error("prts_reload_assets: reserve for fallback failed");
             atomic_store(&prts->is_auto_switch_blocked,0);
             pthread_mutex_unlock(&prts->catalog_lock);
             return;
         }
-        prts_operator_try_load(prts, &prts->operators[0], (char *)respath(PRTS_FALLBACK_ASSET_SUBDIR), PRTS_SOURCE_NAND, 0);
+        prts_operator_entry_t *fallback = &prts->operators[0];
+        int load_result = prts_operator_try_load(prts, fallback, (char *)respath(PRTS_FALLBACK_ASSET_SUBDIR), PRTS_SOURCE_NAND, 0);
         prts->operator_count = 1;
+        // 空素材提示会占用前景，首次播放入场片时等循环转场结束再弹。
+        if(is_first_load && load_result == 0 && fallback->intro_video.enabled && !g_settings.ctrl_word.no_intro_block)
+            atomic_store(&prts->startup_no_assets_warning_pending, true);
+        else
+            ui_warning(UI_WARNING_NO_ASSETS);
     }
 
     // 按持久化清单重排(含剔除已删/收敛重复 UUID)。放在 uuid 找回选中之前，
@@ -690,6 +699,9 @@ static void prts_tick_cb(void* userdata,bool is_last){
                 target_operator_index = req->operator_index;
                 break;
             case PRTS_REQUEST_RELOAD_ASSETS:
+                // 格式化写分区表时 sd-hotplug 会提前发这次请求，盘还没 mkfs。
+                if(atomic_load(&prts->reload_suppressed))
+                    break;
                 // 都要切换素材了 先别处理当前请求了，
                 if(prts->state != PRTS_STATE_IDLE){
                     spsc_bq_push(&prts->req_queue, (void *)req);
@@ -791,8 +803,16 @@ void prts_request_reload_assets(prts_t* prts){
 void prts_hold_playback(prts_t* prts)
 {
     if (!prts) return;
+    atomic_store(&prts->reload_suppressed, 1);
     atomic_store(&prts->suspended, 1);
     mediaplayer_hold(&g_mediaplayer);
+}
+
+void prts_resume_playback(prts_t* prts)
+{
+    if (!prts) return;
+    mediaplayer_release(&g_mediaplayer);
+    atomic_store(&prts->reload_suppressed, 0);
 }
 
 int prts_operators_reserve(prts_t* prts, int need){
@@ -831,6 +851,7 @@ void prts_init(prts_t* prts, overlay_t* overlay){
 
     atomic_store(&prts->is_auto_switch_blocked, 0);
     atomic_store(&prts->suspended, 0);
+    atomic_store(&prts->reload_suppressed, 0);
     atomic_store(&prts->decode_error_warned, 0);
 
     spsc_bq_init(&prts->req_queue, 10);

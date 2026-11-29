@@ -22,6 +22,8 @@
 #define SD_PARTITION_FULL "/dev/mmcblk0p1"
 #define SD_PARTITION_DATA "/dev/mmcblk0p4"
 #define SD_MOUNTPOINT "/sd"
+/* 里面是本进程 pid。sd-hotplug 用它判断格式化是否还活着。 */
+#define SD_FORMAT_GUARD "/var/run/sd-formatting"
 
 enum {
     CHILD_NONE = 0,
@@ -30,7 +32,9 @@ enum {
     CHILD_REFRESH
 };
 
-/* 整卡单一 FAT32 (LBA) 分区，起始 1 MiB，结束用默认值（卡末尾）。 */
+/* 整卡单一 FAT32 (LBA) 分区，起始扇区 2048（1 MiB），结束用默认值（卡末尾）。
+ * 必须带 fdisk -u：busybox 默认按柱面读入，2048 会变成第 2048 柱面，
+ * 分区从十几 GB 处才开始，电脑会报无法识别的存储卡。 */
 static const char FDISK_SCRIPT[] =
     "o\n"
     "n\np\n1\n2048\n\n"
@@ -46,6 +50,38 @@ static void set_error(sd_format_t *format, const char *text, ...)
     va_start(arguments, text);
     (void)vsnprintf(format->error, sizeof(format->error), text, arguments);
     va_end(arguments);
+}
+
+static int hotplug_guard_acquire(void)
+{
+    char text[32];
+    int fd;
+    int length;
+    ssize_t written;
+    fd = open(SD_FORMAT_GUARD, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    length = snprintf(text, sizeof(text), "%ld\n", (long)getpid());
+    if (length < 0 || (size_t)length >= sizeof(text)) {
+        close(fd);
+        (void)unlink(SD_FORMAT_GUARD);
+        errno = EOVERFLOW;
+        return -1;
+    }
+    written = write(fd, text, (size_t)length);
+    if (written != length || fsync(fd) != 0) {
+        int saved = errno;
+        close(fd);
+        (void)unlink(SD_FORMAT_GUARD);
+        errno = saved;
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+void sd_format_release_hotplug(void)
+{
+    (void)unlink(SD_FORMAT_GUARD);
 }
 
 static int64_t monotonic_ms(void)
@@ -506,6 +542,11 @@ int sd_format_start(sd_format_t *format)
     free(mountinfo);
     qsort(format->mounts.paths, format->mounts.count,
           sizeof(format->mounts.paths[0]), deeper_mount_first);
+    /* 写分区表会让 mdev 跑 sd-hotplug。标记必须在卸载和 fdisk 之前落盘。 */
+    if (hotplug_guard_acquire() != 0) {
+        set_error(format, "无法标记格式化进行中: %s", strerror(errno));
+        return -1;
+    }
     format->phase = SD_FORMAT_UNMOUNTING;
     format->progress = 10U;
     for (index = 0U; index < format->mounts.count; ++index) {
@@ -523,10 +564,11 @@ int sd_format_start(sd_format_t *format)
         return 0;
     }
     {
-        char *arguments[3];
+        char *arguments[4];
         arguments[0] = format->fdisk_path;
-        arguments[1] = (char *)SD_DEVICE;
-        arguments[2] = NULL;
+        arguments[1] = "-u";
+        arguments[2] = (char *)SD_DEVICE;
+        arguments[3] = NULL;
         format->child_pid =
             spawn_process(format->fdisk_path, arguments, FDISK_SCRIPT);
     }
@@ -748,6 +790,12 @@ void sd_format_poll(sd_format_t *format)
         struct stat partition_status;
         if (stat(format->target_partition, &partition_status) == 0 &&
             S_ISBLK(partition_status.st_mode)) {
+            /* 旧的 sd-hotplug 可能已经把还没 mkfs 的分区挂上了。 */
+            if (umount2(SD_MOUNTPOINT, MNT_DETACH) != 0 &&
+                errno != EINVAL && errno != ENOENT) {
+                set_error(format, "卸掉热插拔抢挂的 /sd 失败: %s", strerror(errno));
+                return;
+            }
             if (spawn_fat(format) != 0)
                 set_error(format, "无法启动 FAT 格式化工具");
         } else if (monotonic_ms() >= format->deadline_ms) {
