@@ -463,6 +463,15 @@ if(TARGET_PC)
   message(STATUS "PC targets enabled: app_pc_360 / app_pc_720")
 endif()
 
+if(NOT CMAKE_CROSSCOMPILING)
+  enable_testing()
+  add_executable(test_fido_store tests/test_fido_store.c src/fido/fido_store.c)
+  target_include_directories(test_fido_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(test_fido_store PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME fido_store COMMAND test_fido_store)
+endif()
+
 # ============================================================================
 # 安装规则 (可选)：bin/app_* 与 bin/res/ 同级，保持运行时相对结构
 # ============================================================================
