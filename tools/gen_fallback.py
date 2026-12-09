@@ -7,23 +7,29 @@
 
 import argparse
 import subprocess
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import contourpy
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SIZE = (720, 1280)
 FPS = 60
 SECONDS = 8
-# 冷启动黑色滑动与自切淡变的遮盖时长不同；末段定格供两条换片路径共用。
-INTRO_FRAMES = 264
+# 末段保留换片余量，定时切片时不会先回绕到黑场。
+INTRO_FRAMES = 339
+SURVEY_DELAY = 1.2
 SCALE = 2
 MARGIN = 48
-MAP_TOP, MAP_BOTTOM = 155, 1017
+MAP_TOP_EDGE = ((0, 153), (319, 153), (403, 69), (720, 69))
+MAP_BOTTOM_EDGE = ((0, 1208), (371, 1208), (465, 1114), (720, 1114))
+MAP_TOP = min(y for _, y in MAP_TOP_EDGE)
+MAP_BOTTOM = max(y for _, y in MAP_BOTTOM_EDGE) + 1
 ROUTE = [(132, 363), (238, 363), (327, 452), (327, 513),
          (478, 664), (562, 664)]
 STOPS = np.r_[0, np.cumsum(np.hypot(*np.diff(ROUTE, axis=0).T))]
@@ -73,7 +79,15 @@ def river_x(y):
             + 24 * np.cos(y / 37) + 5 * np.sin(y / 13))
 
 
-def terrain():
+def map_aperture(scale=1):
+    matte = Image.new("L", (SIZE[0] * scale, SIZE[1] * scale))
+    outline = MAP_TOP_EDGE + MAP_BOTTOM_EDGE[::-1]
+    ImageDraw.Draw(matte).polygon([(x * scale, y * scale) for x, y in outline], fill=255)
+    return matte
+
+
+@lru_cache(maxsize=1)
+def terrain_field():
     step = 3
     xx = np.arange(0, SIZE[0] + step, step)
     yy = np.arange(MAP_TOP, MAP_BOTTOM + step, step)
@@ -83,19 +97,30 @@ def terrain():
     h = (0.65 * np.sin(u / 91 + v / 168) + 0.62 * np.cos(u / 139 - v / 94)
          + 0.22 * np.sin((u - v) / 47) + 0.09 * np.sin(u / 32 + v / 53))
     h += 1.65 - 1.6 * np.exp(-((x - river_x(y)) / 82) ** 2)
+    return xx, yy, h
+
+
+def terrain_contours():
+    xx, yy, h = terrain_field()
+    contour = contourpy.contour_generator(x=xx, y=yy, z=h)
+    for level in range(-15, 47):
+        for path in contour.lines(level * 0.1):
+            if len(path) > 1:
+                yield level, path
+
+
+def terrain():
+    _, _, h = terrain_field()
     hy, hx = np.gradient(h)
     light = 3 * h + np.clip((hy - hx) * 65, -8, 11)
     rgb = np.uint8(np.stack([19 + light, 35 + light, 40 + light], axis=-1))
     map_size = (SIZE[0] * SCALE, (MAP_BOTTOM - MAP_TOP) * SCALE)
     relief = Image.fromarray(rgb).resize(map_size, Image.Resampling.BILINEAR)
     pen = Pen(relief)
-    contour = contourpy.contour_generator(x=xx, y=yy - MAP_TOP, z=h)
-    for i in range(-15, 47):
-        major = i % 5 == 0
+    for level, path in terrain_contours():
+        major = level % 5 == 0
         color = (83, 100, 100) if major else (52, 72, 75)
-        for path in contour.lines(i * 0.1):
-            if len(path) > 1:
-                pen.line(path, color, 1.3 if major else 0.55)
+        pen.line(path - (0, MAP_TOP), color, 1.3 if major else 0.55)
     ys = np.arange(MAP_TOP, MAP_BOTTOM + 2, 2)
     river = list(zip(river_x(ys), ys - MAP_TOP))
     pen.line(river, (20, 41, 47), 6)
@@ -103,50 +128,60 @@ def terrain():
     return relief
 
 
+def survey_edge(pen, edge, inward):
+    pen.line(edge, (100, 121, 119), 1.5)
+    for (x1, y1), (x2, y2) in zip(edge, edge[1:]):
+        length = np.hypot(x2 - x1, y2 - y1)
+        dx, dy = (x2 - x1) / length, (y2 - y1) / length
+        for i, step in enumerate(range(20, int(length) - 10, 27)):
+            x, y = x1 + step * dx, y1 + step * dy
+            tick = (7 if i % 4 == 0 else 3) * inward
+            pen.line([(x, y), (x - tick * dy, y + tick * dx)], (111, 130, 127))
+
+
 def stationery():
     sheet = Image.new("RGB", tuple(x * SCALE for x in SIZE), BG)
     pen = Pen(sheet)
     with Image.open(ROOT / "assets/epass-logo-2x.png") as source:
         logo = source.crop(source.getbbox())
-    logo_width = 172 * SCALE
+    logo_width = 220 * SCALE
     logo = logo.resize((logo_width, round(logo.height * logo_width / logo.width)),
                        Image.Resampling.LANCZOS)
-    sheet.paste(logo, (MARGIN * SCALE, 43 * SCALE), logo)
-    pen.line([(541, 88), (578, 88), (595, 71), (664, 71)], MUTED, 1.5)
-    pen.line([(563, 96), (582, 96), (599, 79), (633, 79)], RULE, 1.2)
-    pen.ring((668, 71), 4, AMBER, 1.6)
+    sheet.paste(logo, (MARGIN * SCALE, 29 * SCALE), logo)
+    pen.line([(541, 43), (578, 43), (595, 26), (664, 26)], MUTED, 1.5)
+    pen.line([(563, 51), (582, 51), (599, 34), (633, 34)], RULE, 1.2)
+    pen.ring((668, 26), 4, AMBER, 1.6)
     for x, color in ((640, RULE), (649, RULE), (658, AMBER)):
-        pen.polygon([(x, 93), (x + 6, 84), (x + 10, 84), (x + 4, 93)], color)
+        pen.polygon([(x, 48), (x + 6, 39), (x + 10, 39), (x + 4, 48)], color)
 
-    sheet.paste(terrain(), (0, MAP_TOP * SCALE))
+    map_image = terrain()
+    grid_pen = Pen(map_image)
     for x in range(48, 673, 52):
-        for y in range(MAP_TOP + 34, MAP_BOTTOM, 52):
-            pen.line([(x - 2, y), (x + 2, y)], (87, 104, 101), 0.8)
-            pen.line([(x, y - 2), (x, y + 2)], (87, 104, 101), 0.8)
-    for y in (MAP_TOP, MAP_BOTTOM):
-        pen.line([(0, y), (720, y)], RULE, 1.2)
-        direction = 1 if y == MAP_TOP else -1
-        for x in range(48, 673, 26):
-            length = 9 if (x - 48) % 104 == 0 else 4
-            pen.line([(x, y), (x, y + direction * length)], MUTED)
+        for y in range(34, MAP_BOTTOM - MAP_TOP, 52):
+            grid_pen.line([(x - 2, y), (x + 2, y)], (87, 104, 101), 0.8)
+            grid_pen.line([(x, y - 2), (x, y + 2)], (87, 104, 101), 0.8)
+    box = (0, MAP_TOP * SCALE, SIZE[0] * SCALE, MAP_BOTTOM * SCALE)
+    sheet.paste(map_image, box, map_aperture(SCALE).crop(box))
+    survey_edge(pen, MAP_TOP_EDGE, 1)
+    survey_edge(pen, MAP_BOTTOM_EDGE, -1)
+    pen.line([(302, 147), (317, 147), (350, 114)], (164, 139, 95), 1.4)
+    pen.line([(443, 1144), (467, 1120), (492, 1120)], (164, 139, 95), 1.4)
 
     pen.polygon([(648, 204), (638, 231), (648, 224)], PAPER)
     pen.line([(648, 204), (658, 231), (648, 224), (648, 204)], PAPER)
-    label_font = ImageFont.truetype(str(ROOT / "font/BebasNeue.otf"), 26 * SCALE)
-    label_x = MARGIN * SCALE
-    for letter in "STANDBY":
-        pen.draw.text((round(label_x), 1083 * SCALE), letter, font=label_font,
-                      fill=AMBER, anchor="ls")
-        label_x += label_font.getlength(letter) + 2.5 * SCALE
-    font = ImageFont.truetype(str(ROOT / "font/SourceHanSansSC-Regular.otf"), 64 * SCALE)
-    pen.draw.text(((MARGIN - 2) * SCALE, 1166 * SCALE), "等待素材",
-                  font=font, fill=PAPER, anchor="ls")
-    x, y = 643, 1143
-    for i, length in enumerate((8, 15, 23, 15, 8)):
-        pen.line([(x + i * 6, y - length / 2), (x + i * 6, y + length / 2)],
-                 AMBER if i == 2 else RULE, 2)
-    pen.line([(MARGIN, 1212), (672, 1212)], RULE)
-    pen.rect((MARGIN, 1211, 92, 1213), AMBER)
+    label_font = ImageFont.truetype(str(ROOT / "font/BebasNeue.otf"), 24 * SCALE)
+    right = (SIZE[0] - MARGIN) * SCALE
+    label_x = right
+    for letter in reversed("STANDBY"):
+        pen.draw.text((round(label_x), 1164 * SCALE), letter, font=label_font,
+                      fill=AMBER, anchor="rs")
+        label_x -= label_font.getlength(letter) + 2.5 * SCALE
+    font = ImageFont.truetype(str(ROOT / "font/SourceHanSansSC-Regular.otf"), 54 * SCALE)
+    pen.draw.text((right, 1228 * SCALE), "等待素材", font=font, fill=PAPER, anchor="rs")
+    for x, color in ((48, (50, 65, 70)), (70, (72, 86, 88)), (92, (140, 116, 80))):
+        pen.polygon([(x, 1239), (x + 17, 1222), (x + 26, 1222), (x + 9, 1239)], color)
+    pen.line([(MARGIN, 1252), (672, 1252)], RULE)
+    pen.rect((628, 1251, 672, 1253), AMBER)
     return sheet
 
 
@@ -276,43 +311,161 @@ def idle_scene():
     return base
 
 
+@dataclass
+class SurveyStroke:
+    points: list
+    start: float
+    duration: float
+    major: bool
+
+    def index(self, time):
+        return round((len(self.points) - 1) * min(1, max(0, (time - self.start) / self.duration)))
+
+
+def sampled_stroke(path, start, speed, major):
+    path = np.asarray(path)
+    distances = np.r_[0, np.cumsum(np.hypot(*np.diff(path, axis=0).T))]
+    length = distances[-1]
+    samples = np.linspace(0, length, max(2, round(length / 2) + 1))
+    x, y = (np.interp(samples, distances, axis) for axis in path.T)
+    points = list(zip(x.tolist(), y.tolist()))
+    return SurveyStroke(points, start, min(0.97, max(0.19, length / speed)), major)
+
+
+def survey_strokes():
+    yield sampled_stroke(MAP_TOP_EDGE[::-1], 0.60, 1500, True)
+    yield sampled_stroke(MAP_BOTTOM_EDGE, 1.08, 1420, True)
+    tx, ty = ROUTE[0]
+    for level, path in terrain_contours():
+        distances = np.hypot(path[:, 0] - tx, path[:, 1] - ty)
+        seed = np.argmin(distances)
+        major = level % 5 == 0
+        start = SURVEY_DELAY + 1.22 + distances[seed] / 900 + (level % 5) * 0.12
+        # 闭环从同一个起笔点向两边画，两个笔尖最终在环的对侧会合。
+        if np.array_equal(path[0], path[-1]):
+            ring = np.roll(path[:-1], -int(seed), axis=0)
+            path = np.vstack((ring, ring[0]))
+            mid = len(ring) // 2
+            branches = (path[:mid + 1], path[mid:][::-1])
+        else:
+            branches = (path[:seed + 1][::-1], path[seed:])
+        for branch in branches:
+            if len(branch) > 1:
+                yield sampled_stroke(branch, start, 810 if major else 1100, major)
+
+
+def trace_frame(strokes, drawn, time):
+    light = Image.new("RGBA", SIZE)
+    nib = ImageDraw.Draw(light)
+    for stroke in strokes:
+        if not stroke.start <= time < stroke.start + stroke.duration + 0.14:
+            continue
+        head, previous = stroke.index(time), stroke.index(time - 1 / FPS)
+        if head > previous:
+            drawn.line(stroke.points[previous:head + 1], fill=255, width=5)
+        tail = stroke.index(time - 0.14)
+        if tail == head:
+            continue
+        color = (247, 178, 92) if stroke.major else (117, 196, 196)
+        trail = stroke.points[tail:head + 1]
+        fade = 1 - ease((time - stroke.start - stroke.duration) / 0.14)
+        if stroke.major:
+            nib.line(trail, fill=(*color, round(49 * fade)), width=6)
+        nib.line(trail, fill=(*color, round((195 if stroke.major else 128) * fade)),
+                 width=2 if stroke.major else 1)
+        nib.line(trail[-7:], fill=(255, 228, 166, round(250 * fade)) if stroke.major else
+                 (181, 232, 222, round(201 * fade)), width=2)
+    return light
+
+
+def acquire_station(flash, time):
+    tx, ty = ROUTE[0]
+    pen = ImageDraw.Draw(flash)
+    brackets = ease((time - 1.07) / 0.26) * (1 - ease((time - 2.13) / 0.34))
+    if brackets > 0:
+        distance = 51 - 29 * ease((time - 1.15) / 0.82)
+        for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+            x, y = tx + dx * distance, ty + dy * distance
+            pen.line([(x - dx * 10, y), (x, y), (x, y - dy * 10)],
+                     fill=(*AMBER, round(202 * brackets)), width=2)
+    for emitted in (1.64, 2.10):
+        age = time - emitted
+        if 0 < age < 0.64:
+            radius = 14 + 148 * age
+            alpha = round(208 * (1 - ease(age / 0.64)))
+            box = (tx - radius, ty - radius, tx + radius, ty + radius)
+            for start in (18, 138, 258):
+                pen.arc(box, start, start + 93, fill=(157, 212, 204, alpha), width=2)
+
+
 def intro_frames(idle):
     black = Image.new("RGB", SIZE)
     paper = Image.new("RGB", SIZE, BG)
-    map_box = (0, MAP_TOP, SIZE[0], MAP_BOTTOM)
-    terrain_map = idle.crop(map_box)
-    relief = terrain_map.filter(ImageFilter.GaussianBlur(6))
-    # 边缘只在显影波经过时短暂提亮，随后还原循环的等高线原色。
-    pixels = np.asarray(terrain_map, dtype=np.int16)
-    edges = np.clip((pixels[:, :, 1] - np.asarray(relief)[:, :, 1]) / 34, 0, 1)
-    etched = Image.fromarray(np.uint8(np.minimum(255, pixels + edges[:, :, None] * [48, 30, 10])))
-    y, x = np.ogrid[MAP_TOP:MAP_BOTTOM, :SIZE[0]]
+    aperture = map_aperture()
+    exterior = ImageChops.invert(aperture)
+    relief = Image.blend(paper, idle.filter(ImageFilter.GaussianBlur(5)), 0.66)
+    strokes = list(survey_strokes())
+    traced = Image.new("L", SIZE)
+    drawn = ImageDraw.Draw(traced)
     tx, ty = ROUTE[0]
-    distance = np.hypot((x - tx) * 0.85, y - ty)
-    arrival = (distance / distance.max() + 0.018 * np.sin(y / 62 + x / 95)).astype(np.float32)
-
-    def wave(front, width):
-        alpha = np.clip((front - arrival) / width, 0, 1)
-        return Image.fromarray(np.uint8(255 * alpha * alpha * (3 - 2 * alpha)))
-
-    header = idle.crop((0, 0, SIZE[0], MAP_TOP))
-    footer = idle.crop((0, MAP_BOTTOM, SIZE[0], SIZE[1]))
+    station_mask = Image.new("L", (49, 49))
+    ImageDraw.Draw(station_mask).ellipse((1, 1, 47, 47), fill=255)
+    station_face = idle.crop((tx - 24, ty - 24, tx + 25, ty + 25))
+    lamp_box = (537, 17, 678, 56)
+    lamp = idle.crop(lamp_box)
+    y, x = np.ogrid[:SIZE[1], :SIZE[0]]
+    delay = (np.hypot((x - tx) * 0.84, y - ty) / 1220).astype(np.float32)
     for index in range(INTRO_FRAMES):
         t = index / FPS
-        if t < 1.05:
+        if t < 0.45:
             yield black
             continue
-        if t >= 3.0:
+        survey_time = t - SURVEY_DELAY
+        if survey_time >= 3.55:
             yield idle
             continue
-        frame = Image.blend(black, paper, ease((t - 1.05) / 0.52))
-        front = (t - 1.16) / 1.16
-        frame.paste(relief, (0, MAP_TOP), wave(front, 0.34))
-        frame.paste(etched, (0, MAP_TOP), wave(front - 0.15, 0.19))
-        frame.paste(terrain_map, (0, MAP_TOP), wave(front - 0.31, 0.22))
-        frame.paste(header, (0, 0), Image.new("L", header.size, round(255 * ease((t - 1.48) / 0.74))))
-        frame.paste(footer, (0, MAP_BOTTOM), Image.new("L", footer.size, round(255 * ease((t - 2.06) / 0.78))))
+        frame = Image.blend(black, paper, ease((t - 0.45) / 0.62))
+        panel = Image.new("L", SIZE, round(255 * ease((t - 0.86) / 0.67)))
+        ImageDraw.Draw(panel).rectangle((0, SIZE[1] // 2, *SIZE),
+                                        fill=round(255 * ease((survey_time - 2.16) / 0.66)))
+        frame.paste(idle, (0, 0), ImageChops.multiply(panel, exterior))
+        frame.paste(lamp, lamp_box, Image.new("L", lamp.size, round(255 * ease((t - 0.48) / 0.40))))
+        if survey_time > 1.08:
+            foundation = Image.blend(paper, relief, ease((survey_time - 1.08) / 0.95))
+            frame.paste(foundation, (0, 0), aperture)
+        strength = ease((t - 1.02) / 0.30)
+        if strength > 0:
+            frame.paste(station_face, (tx - 24, ty - 24), station_mask.point(lambda v: round(v * strength)))
+
+        flash = trace_frame(strokes, drawn, t)
+        acquire_station(flash, t)
+
+        # 最后一遍由近及远补上河道、网格与台站；已描完的等高线一直保留。
+        fill = np.clip((survey_time - 2.33 - delay * 0.72) / 0.51, 0, 1)
+        wash = Image.fromarray(np.uint8(255 * fill * fill * (3 - 2 * fill)))
+        reveal = ImageChops.multiply(aperture, ImageChops.lighter(traced, wash))
+        frame.paste(idle, (0, 0), reveal)
+        frame.paste(flash, (0, 0), ImageChops.multiply(flash.getchannel("A"), aperture))
         yield frame
+
+
+def transition_poster(image):
+    # 深色地形占了绝大多数像素；按亮度分配色位，给字标和浅色文字留出独立色。
+    pixels = np.asarray(image).reshape(-1, 3)
+    brightness = pixels.max(axis=1)
+    palette = [BG, PAPER, AMBER, (255, 237, 161)]
+    for lo, hi, count in ((0, 58, 15), (59, 145, 7), (146, 255, 6)):
+        band = pixels[(brightness >= lo) & (brightness <= hi)]
+        if band.size:
+            swatches = Image.fromarray(band.reshape(-1, 1, 3)).quantize(count)
+            palette.extend(np.array(swatches.getpalette()).reshape(-1, 3)[:count])
+    palette = np.asarray(palette, dtype=np.uint8)
+    colors, inverse = np.unique(pixels, axis=0, return_inverse=True)
+    delta = colors.astype(np.int32)[:, None, :] - palette
+    indices = np.argmin((delta * delta).sum(axis=2), axis=1).astype(np.uint8)
+    poster = Image.frombytes("P", image.size, indices[inverse].tobytes())
+    poster.putpalette(palette.tobytes())
+    return poster
 
 
 def encode(output, intro):
@@ -338,8 +491,11 @@ def encode(output, intro):
                    "-c:v", "libx264", "-preset", "slow", "-crf", "19", "-threads", "4",
                    "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-colorspace", "bt709",
                    "-color_trc", "bt709", "-color_range", "tv", "-bf", "0", "-refs", "1",
-                   "-g", str(frame_count), "-sc_threshold", "0", "-movflags", "+faststart",
-                   str(temp)]
+                   "-g", str(frame_count), "-sc_threshold", "0", "-movflags", "+faststart"]
+        if intro:
+            # 限制密集描线时的短时读盘突发，避免平均码率被黑场和定格摊低。
+            command.extend(["-profile:v", "main", "-maxrate", "3600k", "-bufsize", "720k"])
+        command.append(str(temp))
         with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
             for frame in frames:
                 encoder.stdin.write(frame.tobytes())
@@ -348,7 +504,7 @@ def encode(output, intro):
                 raise SystemExit("FFmpeg 编码失败")
         if poster is not None:
             still = Path(scratch) / "poster.png"
-            poster.quantize(colors=128).save(still, optimize=True)
+            transition_poster(poster).save(still, optimize=True)
             still.replace(output.with_suffix(".png"))
         temp.replace(output)
 

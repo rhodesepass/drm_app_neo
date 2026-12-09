@@ -94,6 +94,16 @@
 #ifndef EPASS_PLATFORM_F1C
 #define EPASS_PLATFORM_F1C 1
 #endif
+#if !EPASS_PLATFORM_F1C || defined(EPASS_PC_TARGET)
+#define PRTS_INDEXED 1
+#ifdef EPASS_PC_TARGET
+#define PRTS_INDEX_DIR EPASS_PC_DATA_DIR "/run/epass-operators"
+#else
+#define PRTS_INDEX_DIR "/run/epass-operators"
+#endif
+#else
+#define PRTS_INDEXED 0
+#endif
 
 // ========== Screen Configuration ==========
 // 屏目标由构建系统注入：cmake -DEPASS_SCREEN=360x640 | 480x854 | 720x1280
@@ -289,8 +299,10 @@
 // H.265 单帧压得更满(IRAP 大帧常超 512K)，单独给到 1M。
 #define VDEC_OUTPUT_BUF_SIZE (512 * 1024)
 #define VDEC_OUTPUT_BUF_SIZE_H265 (1024 * 1024)
-// 64 MiB D1s 还需容纳 HEVC 辅助缓冲、UI 和 Spine 加载峰值，不能把 CMA 全留给预解码。
-#define VDEC_CAPTURE_NV12_BUDGET_SPINE_D1S (16 * 1024 * 1024)
+// 64 MiB D1s 加载全屏转场图或 Spine 时还要给 UI 和解码辅助缓冲留内存。
+#define VDEC_CAPTURE_NV12_BUDGET_OVERLAY_D1S (16 * 1024 * 1024)
+// IOMMU 与 UI 共享物理页，给后续 UI 操作、线程和内核留出余量。
+#define VDEC_RAM_RESERVE_D1S (4u * 1024u * 1024u)
 #define VDEC_OUTPUT_BUF_COUNT 2
 // B 帧重排深度下限（素材 has_b_frames=2）
 #define VDEC_REORDER_DEPTH 2
@@ -493,6 +505,8 @@
 #define PRTS_ORDER_FILE EPASS_PC_DATA_DIR "/epass_oporder.txt"
 #undef PRTS_ASSET_DIR
 #define PRTS_ASSET_DIR EPASS_PC_DATA_DIR "/assets/"
+#undef PRTS_ASSET_DIR_SD
+#define PRTS_ASSET_DIR_SD EPASS_PC_DATA_DIR "/sd/assets/"
 #undef APPS_PARSE_LOG
 #define APPS_PARSE_LOG EPASS_PC_DATA_DIR "/apps.log"
 #undef APPS_DIR

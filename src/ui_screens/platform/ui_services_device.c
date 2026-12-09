@@ -10,6 +10,7 @@
 #include "ui_screens/screens/screen_warning.h"
 #include "ui_screens/screens/screen_confirm.h"
 #include "ui/uix_session.h"
+#include "render/mediaplayer.h"
 
 #include <lvgl/lvgl.h>
 #include "config.h"
@@ -18,6 +19,7 @@
 #include "utils/log.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -66,6 +68,7 @@ static curr_screen_t unmap_screen(screen_id_t s)
         // 密钥维护挂在设置下面，IPC 屏号不另开一档。
         case SCREEN_FIDO:       return curr_screen_t_SCREEN_SETTINGS;
         case SCREEN_MAINTAIN:   return curr_screen_t_SCREEN_SETTINGS;
+        case SCREEN_CLOCK:      return curr_screen_t_SCREEN_SETTINGS;
         default:                return curr_screen_t_SCREEN_MAINMENU;
     }
 }
@@ -84,6 +87,10 @@ static const char *warn_title(warning_type_t t)
         case UI_WARNING_APP_LOAD_ERROR:       return "部分APP加载失败";
         case UI_WARNING_APP_ALREADY_RUNNING:  return "APP已经在后台运行";
         case UI_WARNING_VIDEO_DECODE_ERROR:   return "素材解码失败";
+        case UI_WARNING_VIDEO_UNSUPPORTED:    return "视频编码参数不受支持";
+        case UI_WARNING_VIDEO_RESOURCE_LIMIT:  return "视频超出播放资源限制";
+        case UI_WARNING_VIDEO_SOURCE_LOST:    return "视频读取中断";
+        case UI_WARNING_VIDEO_PLAYBACK_UNAVAILABLE: return "播放器暂不可用";
         default:                              return "未知错误";
     }
 }
@@ -100,6 +107,10 @@ static const char *warn_desc(warning_type_t t)
         case UI_WARNING_APP_LOAD_ERROR:       return "请根据日志检查APP配置文件是否正确";
         case UI_WARNING_APP_ALREADY_RUNNING:  return "此APP已在后台运行，可在应用列表界面关闭。";
         case UI_WARNING_VIDEO_DECODE_ERROR:   return "视频格式不受支持或文件已损坏。";
+        case UI_WARNING_VIDEO_UNSUPPORTED:    return "请检查视频的分辨率、位深、色度格式和编码选项。";
+        case UI_WARNING_VIDEO_RESOURCE_LIMIT:  return "视频索引、单帧大小或解码缓冲超过设备预算，已停止播放。";
+        case UI_WARNING_VIDEO_SOURCE_LOST:    return "请检查素材文件及存储设备后重试。";
+        case UI_WARNING_VIDEO_PLAYBACK_UNAVAILABLE: return "请稍后重试。";
         default:                              return "为什么你能看到这个告警页面？";
     }
 }
@@ -108,6 +119,7 @@ static const char *warn_icon(warning_type_t t)
     switch (t) {
         case UI_WARNING_LOW_BATTERY:          return UI_ICON_BATTERY_EMPTY;
         case UI_WARNING_ASSET_ERROR:          return UI_ICON_TRIANGLE_EXCLAMATION;
+        case UI_WARNING_VIDEO_SOURCE_LOST:
         case UI_WARNING_SD_MOUNT_ERROR:       return UI_ICON_SD_CARD;
         case UI_WARNING_PRTS_CONFLICT:        return UI_ICON_CAR_BURST;
         case UI_WARNING_NO_ASSETS:            return UI_ICON_BORDER_NONE;
@@ -115,7 +127,10 @@ static const char *warn_icon(warning_type_t t)
         case UI_WARNING_APP_NO_DIRECT_START:  return UI_ICON_TRIANGLE_EXCLAMATION;
         case UI_WARNING_APP_LOAD_ERROR:       return UI_ICON_TRIANGLE_EXCLAMATION;
         case UI_WARNING_APP_ALREADY_RUNNING:  return UI_ICON_CAR_BURST;
-        case UI_WARNING_VIDEO_DECODE_ERROR:   return UI_ICON_TRIANGLE_EXCLAMATION;
+        case UI_WARNING_VIDEO_DECODE_ERROR:
+        case UI_WARNING_VIDEO_UNSUPPORTED:
+        case UI_WARNING_VIDEO_PLAYBACK_UNAVAILABLE:
+        case UI_WARNING_VIDEO_RESOURCE_LIMIT:  return UI_ICON_TRIANGLE_EXCLAMATION;
         default:                              return UI_ICON_QUESTION;
     }
 }
@@ -124,8 +139,12 @@ static uint32_t warn_color(warning_type_t t)
     switch (t) {
         case UI_WARNING_LOW_BATTERY:
         case UI_WARNING_SD_MOUNT_ERROR:
+        case UI_WARNING_VIDEO_SOURCE_LOST:
         case UI_WARNING_NOT_IMPLEMENTED:
-        case UI_WARNING_VIDEO_DECODE_ERROR:   return UI_COLOR_ERROR;
+        case UI_WARNING_VIDEO_DECODE_ERROR:
+        case UI_WARNING_VIDEO_UNSUPPORTED:
+        case UI_WARNING_VIDEO_PLAYBACK_UNAVAILABLE:
+        case UI_WARNING_VIDEO_RESOURCE_LIMIT:  return UI_COLOR_ERROR;
         case UI_WARNING_ASSET_ERROR:
         case UI_WARNING_PRTS_CONFLICT:
         case UI_WARNING_NO_ASSETS:
@@ -163,30 +182,55 @@ typedef struct {
     uint32_t color;
     bool     on_heap;
     const char *log_path;   // 非 NULL 且有关联 APP 时改走 confirm
+    char     operator_desc[160];
 } warn_info_t;
 
 static spsc_bq_t   s_confirm_q;   // 定义在前:告警要看它排没排队
 static spsc_bq_t   s_warn_q;
 static lv_timer_t *s_warn_timer;
 static uint32_t    s_warn_last_tick;
-static bool        s_inited;
+static atomic_bool s_inited;
 
-// prts/apps 的首次扫描在 main 里,早于 ui_services_init(LVGL 起来才建队列),
-// 开机就报错的告警会全丢。先记下来,init 时补投。此时只有 main 线程在跑,不用加锁。
+// 首轮扫描与视频回调都可能早于 LVGL 的告警队列。
 #define WARN_PENDING_MAX 4
-static warning_type_t s_pending_warn[WARN_PENDING_MAX];
+static pthread_mutex_t s_pending_lock = PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    warning_type_t type;
+    char operator_name[40];
+} pending_warning_t;
+static pending_warning_t s_pending_warn[WARN_PENDING_MAX];
 static int            s_pending_warn_count;
 
-void ui_warning(warning_type_t type)
+static warning_type_t playback_warning(int play_result)
+{
+    switch (play_result) {
+        case MP_PLAY_LIMIT:       return UI_WARNING_VIDEO_RESOURCE_LIMIT;
+        case MP_PLAY_UNSUPPORTED: return UI_WARNING_VIDEO_UNSUPPORTED;
+        case MP_PLAY_SOURCE_LOST: return UI_WARNING_VIDEO_SOURCE_LOST;
+        case MP_PLAY_BUSY:
+        case MP_PLAY_UNAVAILABLE: return UI_WARNING_VIDEO_PLAYBACK_UNAVAILABLE;
+        default:                  return UI_WARNING_VIDEO_DECODE_ERROR;
+    }
+}
+
+static void queue_warning(warning_type_t type, const char *operator_name)
 {
     if (!s_inited) {
-        for (int i = 0; i < s_pending_warn_count; i++)
-            if (s_pending_warn[i] == type) return;
-        if (s_pending_warn_count < WARN_PENDING_MAX)
-            s_pending_warn[s_pending_warn_count++] = type;
-        else
-            log_warn("ui_warning before init, dropped (type=%d)", type);
-        return;
+        pthread_mutex_lock(&s_pending_lock);
+        if (!s_inited) {
+            int i = 0;
+            while (i < s_pending_warn_count && (s_pending_warn[i].type != type ||
+                   strcmp(s_pending_warn[i].operator_name, operator_name))) i++;
+            if (i == s_pending_warn_count && i < WARN_PENDING_MAX) {
+                s_pending_warn[i].type = type;
+                snprintf(s_pending_warn[i].operator_name, sizeof(s_pending_warn[i].operator_name),
+                         "%s", operator_name);
+                s_pending_warn_count++;
+            }
+            pthread_mutex_unlock(&s_pending_lock);
+            return;
+        }
+        pthread_mutex_unlock(&s_pending_lock);
     }
     warn_info_t *info = calloc(1, sizeof(*info));
     if (!info) return;
@@ -196,7 +240,27 @@ void ui_warning(warning_type_t type)
     info->color   = warn_color(type);
     info->on_heap = false;
     info->log_path = warn_log_path(type);
-    spsc_bq_push(&s_warn_q, info);
+    if (*operator_name) {
+        snprintf(info->operator_desc, sizeof(info->operator_desc),
+                 "已跳过「%s」，并将其移出干员列表。素材文件仍保留。", operator_name);
+        info->desc = info->operator_desc;
+    }
+    if (spsc_bq_try_push(&s_warn_q, info)) free(info);
+}
+
+void ui_warning(warning_type_t type)
+{
+    queue_warning(type, "");
+}
+
+void ui_warning_playback(int play_result)
+{
+    ui_warning(playback_warning(play_result));
+}
+
+void ui_warning_operator_skipped(const char *name, int play_result)
+{
+    queue_warning(playback_warning(play_result), *name ? name : "未命名干员");
 }
 
 void ui_warning_custom(char *title, char *desc, char *icon, uint32_t color)
@@ -292,13 +356,16 @@ void ui_services_init(void)
     s_warn_timer    = lv_timer_create(warn_timer_cb,    UI_WARNING_TIMER_TICK_PERIOD / 1000, NULL);
     s_confirm_timer = lv_timer_create(confirm_timer_cb, UI_WARNING_TIMER_TICK_PERIOD / 1000, NULL);
     s_warn_last_tick = lv_tick_get();
-    s_inited = true;
-    log_info("==> ui_services initialized");
-
+    pthread_mutex_lock(&s_pending_lock);
     int pending = s_pending_warn_count;
+    pending_warning_t startup_warnings[WARN_PENDING_MAX];
+    memcpy(startup_warnings, s_pending_warn, (size_t)pending * sizeof(startup_warnings[0]));
     s_pending_warn_count = 0;
+    s_inited = true;
+    pthread_mutex_unlock(&s_pending_lock);
+    log_info("==> ui_services initialized");
     for (int i = 0; i < pending; i++)
-        ui_warning(s_pending_warn[i]);
+        queue_warning(startup_warnings[i].type, startup_warnings[i].operator_name);
 }
 void ui_services_destroy(void)
 {

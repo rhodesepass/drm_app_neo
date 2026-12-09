@@ -14,7 +14,6 @@ def main():
     parser.add_argument("--height", type=int, default=1280)
     a = parser.parse_args()
     planes = json.loads(a.prefix.with_suffix(".json").read_text())
-    palette = np.frombuffer(a.prefix.with_suffix(".palette").read_bytes(),dtype="<u4")
     canvas = Image.new("RGBA",(a.width,a.height),(0,0,0,255))
     for plane in sorted(planes,key=lambda p:p["properties"].get("zpos",0)):
         p = plane["properties"]
@@ -22,8 +21,13 @@ def main():
             continue
         w,h,pitch = plane["width"],plane["height"],plane["pitch"]
         raw = Path(f"{a.prefix}-{plane['plane']}.raw").read_bytes()
+        if len(raw) != plane["bytes"]:
+            raise ValueError(f"plane {plane['plane']} has {len(raw)} bytes, expected {plane['bytes']}")
         fmt = plane["format"].to_bytes(4,"little").decode()
         if fmt == "C8  ":
+            palette = np.frombuffer(a.prefix.with_suffix(".palette").read_bytes(),dtype="<u4")
+            if palette.size != 256:
+                raise ValueError("expected a 256-entry mixer palette")
             indices = np.frombuffer(raw,dtype=np.uint8).reshape(h,pitch)[:,:w]
             argb = palette[indices]
             rgba = np.stack([(argb>>16)&255,(argb>>8)&255,argb&255,argb>>24],axis=-1).astype(np.uint8)
@@ -31,6 +35,11 @@ def main():
             rgb = np.frombuffer(raw,dtype="<u2").reshape(h,pitch//2)[:,:w]
             rgba = np.stack([((rgb>>11)&31)*255//31,((rgb>>5)&63)*255//63,
                              (rgb&31)*255//31,np.full_like(rgb,255)],axis=-1).astype(np.uint8)
+        elif fmt in ("AR24", "XR24"):
+            bgra = np.frombuffer(raw, dtype=np.uint8).reshape(h, pitch)[:, :w * 4].reshape(h, w, 4)
+            rgba = bgra[:, :, [2, 1, 0, 3]].copy()
+            if fmt == "XR24":
+                rgba[:, :, 3] = 255
         elif fmt == "NV12":
             y = np.frombuffer(raw,dtype=np.uint8,count=h*pitch).reshape(h,pitch)[:,:w].astype(float)
             uv = np.frombuffer(raw,dtype=np.uint8,offset=plane["uv_offset"]).reshape((h+1)//2,plane["uv_pitch"])[:,:w]

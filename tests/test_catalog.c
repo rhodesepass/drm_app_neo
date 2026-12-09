@@ -20,8 +20,10 @@ static screen_id_t destination;
 static int app_count, op_count, playing, launched = -1;
 static char names[PRTS_OPERATORS_MAX][40], icon_path[sizeof(((ui_op_entry_t *)0)->logo_path)];
 static bool running[APPS_MAX];
+static bool ext_only[APPS_MAX];
 static uint32_t now;
 static unsigned inputs, frames, entry_reads;
+static unsigned moves, saves;
 static uint8_t indexed[UI_WIDTH];
 
 lv_group_t *screens_group(void) { return group; }
@@ -35,8 +37,11 @@ bool ui_backend_applist_get(int i, ui_app_entry_t *out)
     if (i < 0 || i >= app_count) return false;
     ++entry_reads;
     *out = (ui_app_entry_t){.name = names[i], .desc = "应用说明和较长的第二行文字",
-        .logo_path = i % 3 ? icon_path : "", .version = "1.0", .kind = "后台应用",
-        .state = running[i] ? UI_APP_BG : UI_APP_STOPPED, .sd = i % 2 == 0};
+        .logo_path = i % 3 ? icon_path : "", .version = "1.0",
+        .kind = ext_only[i] ? "文件查看器" : "后台应用",
+        .state = (!ext_only[i] && running[i]) ? UI_APP_BG : UI_APP_STOPPED,
+        .sd = i % 2 == 0,
+        .extension_only = ext_only[i]};
     return true;
 }
 
@@ -45,17 +50,30 @@ bool ui_backend_oplist_get(int i, ui_op_entry_t *out)
     if (i < 0 || i >= op_count) return false;
     memset(out, 0, sizeof(*out));
     snprintf(out->name, sizeof(out->name), "%s", names[i]);
+    strcpy(out->desc, "干员介绍");
     if (i % 3) snprintf(out->logo_path, sizeof(out->logo_path), "%s", icon_path);
     out->res = "720";
     return true;
 }
 
 void ui_backend_oplist_select(int i) { playing = i; }
+void ui_backend_oplist_move(int from, int to)
+{
+    assert(from >= 0 && from < op_count && to >= 0 && to < op_count && abs(to - from) == 1);
+    char tmp[sizeof(names[0])];
+    memcpy(tmp, names[from], sizeof(tmp));
+    memcpy(names[from], names[to], sizeof(tmp));
+    memcpy(names[to], tmp, sizeof(tmp));
+    if (playing == from) playing = to;
+    else if (playing == to) playing = from;
+    ++moves;
+}
+void ui_backend_oplist_save_order(void) { ++saves; }
 bool ui_backend_applist_select(int i)
 {
     assert(i >= 0 && i < app_count);
     launched = i;
-    return true;
+    return !ext_only[i];
 }
 
 static uint32_t tick(void) { return now; }
@@ -104,8 +122,23 @@ static unsigned check(lv_obj_t *root, bool applications, int expected, int count
         previous = id;
         assert(lv_obj_has_state(row, LV_STATE_CHECKED) == (id == (unsigned)expected));
         marked += lv_obj_has_state(row, LV_STATE_CHECKED);
+        lv_obj_t *icon = lv_obj_get_child_by_type(row, 1, &lv_image_class);
+        assert(icon);
+        if (applications) {
+            bool is_ext = ext_only[id];
+            bool is_sel = (id == (unsigned)expected);
+            bool has_div = is_ext && id > 0 && !ext_only[id - 1];
+            assert(lv_obj_has_state(row, LV_STATE_USER_1) == is_ext);
+            assert(lv_obj_has_state(row, LV_STATE_USER_2) == has_div);
+            assert(lv_obj_has_state(name, LV_STATE_USER_1) == is_ext);
+            assert(lv_obj_has_state(name, LV_STATE_CHECKED) == is_sel);
+            assert(lv_obj_has_state(icon, LV_STATE_USER_1) == is_ext);
+            assert(lv_obj_has_state(icon, LV_STATE_CHECKED) == is_sel);
+            lv_color_t expected_text = (is_ext && !is_sel) ? ui_color(UI_C_MUTED) : ui_color(UI_C_TEXT);
+            assert(lv_color_eq(lv_obj_get_style_text_color(name, LV_PART_MAIN), expected_text));
+        }
         lv_obj_t *mark = lv_obj_get_child(row, -1);
-        bool has_mark = applications ? running[id] : id == (unsigned)playing;
+        bool has_mark = applications ? (!ext_only[id] && running[id]) : id == (unsigned)playing;
         assert(lv_obj_has_flag(mark, LV_OBJ_FLAG_HIDDEN) != has_mark);
         if (!settled) continue;
         lv_area_t a, n, m;
@@ -113,8 +146,6 @@ static unsigned check(lv_obj_t *root, bool applications, int expected, int count
         lv_obj_get_coords(name, &n);
         lv_obj_get_coords(mark, &m);
         assert(n.y1 >= a.y1 && n.y2 <= a.y2);
-        lv_obj_t *icon = lv_obj_get_child_by_type(row, 1, &lv_image_class);
-        assert(icon);
         if (!lv_obj_has_flag(icon, LV_OBJ_FLAG_HIDDEN)) {
             lv_area_t art;
             lv_obj_get_coords(icon, &art);
@@ -175,8 +206,9 @@ static void check_burst(lv_obj_t *page, lv_obj_t *home, int *selected)
 
     press(selected, 1);
     press(selected, 1);
+    destination = SCREEN_APPLIST;
     screen_applist_key(LV_KEY_ENTER);
-    assert(launched == *selected && destination == SCREEN_SPINNER);
+    assert(launched == *selected && destination == (ext_only[*selected] ? SCREEN_APPLIST : SCREEN_SPINNER));
     lv_screen_load(home);
     lv_screen_load(page);
     advance(200);
@@ -196,8 +228,72 @@ static void check_burst(lv_obj_t *page, lv_obj_t *home, int *selected)
     check(page, true, 0, app_count, true);
 }
 
+static void check_reorder(lv_obj_t *ops, lv_obj_t *home)
+{
+    destination = SCREEN_OPLIST;
+    const unsigned start_moves = moves, start_saves = saves;
+    char name[sizeof(names[0])];
+    memcpy(name, names[0], sizeof(name));
+    playing = 0;
+    op_count = 1;
+    now += 301;
+    screen_oplist_tick();
+    assert(!screen_oplist_supports_extra_hold());
+    screen_oplist_extra_hold();
+    op_count = 3;
+    now += 301;
+    screen_oplist_tick();
+    assert(screen_oplist_supports_extra_hold());
+    lv_obj_t *brief = lv_obj_get_child(ops, 1);
+    lv_obj_t *desc = lv_obj_get_child(brief, 3);
+    lv_obj_t *meta = lv_obj_get_child(brief, 4);
+    assert(!strcmp(lv_label_get_text(desc), "干员介绍"));
+    assert(!strcmp(lv_label_get_text(meta), "720   NAND"));
+    screen_oplist_extra_hold();
+    assert(!screen_oplist_supports_extra_hold());
+
+    assert(screen_oplist_key(LV_KEY_LEFT));
+    assert(screen_oplist_key(LV_KEY_RIGHT));
+    assert(screen_oplist_key(LV_KEY_RIGHT));
+    assert(screen_oplist_key(LV_KEY_RIGHT));
+    screen_oplist_tick();
+    advance(200);
+    assert(moves == start_moves + 2 && saves == start_saves && playing == 2);
+    assert(!strcmp(name, names[2]));
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(brief, 2)), name));
+    assert(!strcmp(lv_label_get_text(desc), "排序中：上下滑动移动干员，轻触或长按保存。"));
+    assert(!strcmp(lv_label_get_text(meta), "720   NAND"));
+    lv_obj_t *track = lv_obj_get_child(lv_obj_get_child(ops, 0), 0);
+    lv_obj_t *picked = lv_obj_get_child(track, 3);
+    assert(lv_obj_has_state(picked, LV_STATE_EDITED));
+
+    assert(screen_oplist_key(LV_KEY_ENTER));
+    screen_oplist_tick();
+    assert(saves == start_saves + 1 && destination == SCREEN_OPLIST);
+    assert(!lv_obj_has_state(picked, LV_STATE_EDITED) && screen_oplist_supports_extra_hold());
+    assert(!strcmp(lv_label_get_text(desc), "干员介绍"));
+    assert(!strcmp(lv_label_get_text(meta), "720   NAND"));
+    screen_oplist_extra_hold();
+    assert(screen_oplist_key(LV_KEY_LEFT));
+    assert(screen_oplist_key(LV_KEY_ESC));
+    assert(playing == 1 && saves == start_saves + 2 && destination == SCREEN_OPLIST);
+    screen_oplist_extra_hold();
+    assert(screen_oplist_key(LV_KEY_LEFT));
+    lv_screen_load(home);
+    assert(playing == 0 && saves == start_saves + 3 && !strcmp(name, names[0]));
+    lv_screen_load(ops);
+    assert(screen_oplist_supports_extra_hold());
+    screen_oplist_extra_hold();
+    assert(screen_oplist_key(LV_KEY_ENTER));
+    assert(saves == start_saves + 3);
+}
+
 static void exercise(int theme, lv_obj_t *home)
 {
+    for (int i = 0; i < APPS_MAX; ++i) {
+        ext_only[i] = i >= APPS_MAX - 10;
+        running[i] = !ext_only[i] && (i % 3 == 0);
+    }
     ui_theme_apply(theme);
     ui_palette_prepare();
     app_count = 0;
@@ -230,14 +326,25 @@ static void exercise(int theme, lv_obj_t *home)
             assert(descendants(page) == objects);
             destination = SCREEN_APPLIST;
             screen_applist_key(LV_KEY_ENTER);
-            assert(launched == selected && destination == SCREEN_SPINNER);
+            assert(launched == selected && destination == (ext_only[selected] ? SCREEN_APPLIST : SCREEN_SPINNER));
             lv_screen_load(home);
             lv_screen_load(page);
             advance(200);
             check(page, true, selected, app_count, true);
         }
     }
-    for (int i = 0; i < app_count / 2; ++i) move(page, &selected, 1, 8);
+    /* 跨分隔线来回滚动验证槽位状态与分隔线复用 */
+    for (int i = 0; i < APPS_MAX - 10; ++i) move(page, &selected, 1, 8);
+    advance(200);
+    check(page, true, selected, app_count, true);
+    for (int i = 0; i < 6; ++i) move(page, &selected, -1, 8);
+    advance(200);
+    check(page, true, selected, app_count, true);
+    for (int i = 0; i < 6; ++i) move(page, &selected, 1, 8);
+    advance(200);
+    check(page, true, selected, app_count, true);
+
+    for (int i = 0; i < app_count / 2; ++i) move(page, &selected, -1, 8);
     for (unsigned i = 0; i < 40; ++i) move(page, &selected, i % 2 ? -1 : 1, 8);
     running[selected] = !running[selected];
     now += 301;
@@ -249,7 +356,19 @@ static void exercise(int theme, lv_obj_t *home)
     now += 301;
     screen_applist_tick();
     advance(200);
-    check(page, true, 2, app_count, true);
+    check(page, true, selected > 2 ? 2 : selected, app_count, true);
+    selected = selected > 2 ? 2 : selected;
+
+    /* 全为仅扩展名应用时，首行不应带分隔线 */
+    for (int i = 0; i < 3; ++i) ext_only[i] = true;
+    now += 301;
+    screen_applist_tick();
+    advance(200);
+    check(page, true, selected, app_count, true);
+    destination = SCREEN_APPLIST;
+    screen_applist_key(LV_KEY_ENTER);
+    assert(launched == selected && destination == SCREEN_APPLIST);
+
     assert(descendants(page) == objects);
     screen_applist_key(LV_KEY_ESC);
     assert(destination == SCREEN_MAINMENU);
@@ -262,14 +381,13 @@ static void exercise(int theme, lv_obj_t *home)
     lv_obj_t *ops = screen_oplist_create();
     lv_screen_load(ops);
     advance(200);
-    /* 第二套主题继承上一轮干员页的选中位置。 */
-    int position = theme ? 1 : 0;
-    rows = check(ops, false, position, op_count, true);
+    rows = check(ops, false, 0, op_count, true);
     screen_oplist_key(LV_KEY_RIGHT);
     screen_oplist_tick();
     advance(200);
-    check(ops, false, position + 1, op_count, true);
+    check(ops, false, 1, op_count, true);
     printf("干员 %d×%d 主题%d：%d 项，显示 %u 行\n", UI_WIDTH, UI_HEIGHT, theme, op_count, rows);
+    check_reorder(ops, home);
     lv_screen_load(home);
     lv_obj_delete(ops);
 }
@@ -299,6 +417,6 @@ int main(void)
     exercise(0, home);
     exercise(1, home);
     lv_display_delete(display);
-    puts("PASS: 长列表滚动、快速反向、首尾、选中、后台标记、刷新与复用");
+    puts("PASS: 长列表导航、后台标记、复用、干员排序与保存");
     return 0;
 }

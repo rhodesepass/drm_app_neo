@@ -27,6 +27,7 @@ typedef enum {
     SCREEN_ABOUT,
     SCREEN_FIDO,
     SCREEN_MAINTAIN,
+    SCREEN_CLOCK,
     SCREEN_COUNT
 } screen_id_t;
 
@@ -51,6 +52,9 @@ void screens_rebuild(screen_id_t id);
 
 // 返回 true 时，按键已经由页面消费。
 bool screens_handle_key(uint32_t key);
+bool screens_supports_extra_hold(void);
+void screens_extra_hold(void);
+// 0..100 为普通长按进度，100..200 为超长按的第二段进度。
 void screens_touch_feedback(bool down, int position, unsigned progress);
 void screens_power_short(void);
 void screens_power_double(void);

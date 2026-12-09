@@ -66,6 +66,12 @@ else()
 endif()
 message(STATUS "EPASS_PLATFORM=${EPASS_PLATFORM}")
 
+set(_fallback_config "${CMAKE_CURRENT_SOURCE_DIR}/assets/fallback/epconfig.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_fallback_config}")
+file(READ "${_fallback_config}" _fallback_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," EPASS_FALLBACK_BYTES "${_fallback_hex}")
+configure_file(cmake/fallback_config.h.in generated/fallback_config.h @ONLY)
+
 if(TARGET_PC OR EPASS_PLATFORM STREQUAL "d1s")
   set(_menu_row_cache_default ON)
 else()
@@ -230,9 +236,11 @@ set(EPASS_SOURCES
   src/main.c
 
   src/prts/prts.c
+  src/prts/catalog_index.c
   src/prts/operators.c
 
   src/apps/apps.c
+  src/apps/apps_sort.c
   src/apps/extmap.c
   src/apps/apps_cfg_parse.c
   src/apps/ipc_common.c
@@ -264,6 +272,7 @@ set(EPASS_SOURCES
   src/ui_screens/screens/screen_displayimg.c
   src/ui_screens/screens/screen_filemanager.c
   src/ui_screens/screens/screen_settings.c
+  src/ui_screens/screens/screen_clock.c
   src/ui_screens/screens/screen_fido.c
   src/ui_screens/screens/screen_maintain.c
   src/fido/fido_store.c
@@ -342,8 +351,12 @@ function(add_epass_target name screen_define)
     src/driver/input_gestures.c
     src/render/mediaplayer.c
   )
+  if(EPASS_PLATFORM STREQUAL "d1s")
+    target_sources(${name} PRIVATE src/render/video_d1s_buffers.c)
+  endif()
   epass_link_spine(${name})
   target_include_directories(${name} PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/lvgl
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -442,6 +455,7 @@ if(TARGET_PC)
       target_sources(${name} PRIVATE ${POSIX_ONLY_SOURCES})
     endif()
     target_include_directories(${name} PRIVATE
+      ${CMAKE_CURRENT_BINARY_DIR}/generated
       ${CMAKE_CURRENT_SOURCE_DIR}
       ${CMAKE_CURRENT_SOURCE_DIR}/lvgl
       ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -499,6 +513,7 @@ if(TARGET_PC)
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RES_PNG}  ${RES_OUT_DIR}/
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RES_FONT} ${RES_OUT_DIR}/fonts/
       COMMAND ${CMAKE_COMMAND} -E make_directory ${PCDATA_OUT_DIR}/assets
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${PCDATA_OUT_DIR}/run/epass-operators
       COMMAND ${CMAKE_COMMAND} -E make_directory ${PCDATA_OUT_DIR}/app
       COMMAND ${CMAKE_COMMAND} -E make_directory ${PCDATA_OUT_DIR}/dispimg
       COMMENT "Copying assets -> res/ and ensuring pcdata/{assets,app,dispimg} next to ${name}"
@@ -521,6 +536,22 @@ endif()
 
 if(NOT CMAKE_CROSSCOMPILING)
   enable_testing()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_operator_index tests/test_index_watch.c src/prts/catalog_index.c src/utils/cJSON.c)
+    target_include_directories(test_operator_index PRIVATE src)
+    target_compile_options(test_operator_index PRIVATE -UNDEBUG)
+    target_link_libraries(test_operator_index PRIVATE m)
+    add_test(NAME operator_index COMMAND test_operator_index)
+  endif()
+  if(NOT TARGET_PC AND EPASS_PLATFORM STREQUAL "d1s")
+    add_executable(test_d1s_buffers tests/test_d1s_buffers.c
+      src/render/video_d1s_buffers.c src/render/video_memory_budget.c)
+    target_include_directories(test_d1s_buffers PRIVATE src)
+    target_compile_definitions(test_d1s_buffers PRIVATE EPASS_PLATFORM_F1C=0)
+    target_compile_options(test_d1s_buffers PRIVATE -UNDEBUG)
+    target_link_libraries(test_d1s_buffers PRIVATE srgnvdec::srgnvdec)
+    add_test(NAME video_d1s_buffers COMMAND test_d1s_buffers)
+  endif()
   add_executable(test_fido_store tests/test_fido_store.c src/fido/fido_store.c)
   target_include_directories(test_fido_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_options(test_fido_store PRIVATE
@@ -536,6 +567,17 @@ if(NOT CMAKE_CROSSCOMPILING)
   target_compile_options(test_maintain PRIVATE
     -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   add_test(NAME maintain COMMAND test_maintain)
+  add_executable(test_apps_sort
+    tests/test_apps_sort.c
+    src/apps/apps_sort.c
+    src/apps/extmap.c
+    src/utils/log.c)
+  target_include_directories(test_apps_sort PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${LIBDRM_INCLUDE_DIRS})
+  target_compile_options(test_apps_sort PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -UNDEBUG)
+  add_test(NAME apps_sort COMMAND test_apps_sort)
 endif()
 
 # ============================================================================

@@ -2,21 +2,26 @@
 
 #include <limits.h>
 
+uint64_t video_nv12_frame_bytes(unsigned width, unsigned height)
+{
+    if (!width || !height || width > 4096 || height > 2304)
+        return 0;
+    return (uint64_t)((width + 31u) & ~31u) * ((height + 31u) & ~31u) * 3u / 2u;
+}
+
 int video_limit_nv12_capture(unsigned width, unsigned height, unsigned floor,
                              uint64_t budget_bytes, unsigned *base,
                              unsigned *smooth, unsigned *limit)
 {
     uint64_t frame_bytes, slots;
-    unsigned aligned_width, aligned_height, new_base, new_smooth, room;
+    unsigned new_base, new_smooth, room;
 
+    frame_bytes = video_nv12_frame_bytes(width, height);
     if (!base || !smooth || !limit || base == smooth || base == limit ||
-        smooth == limit || !width || !height || width > 4096 || height > 2304 ||
+        smooth == limit || !frame_bytes ||
         !floor || floor > 32)
         return -1;
 
-    aligned_width = (width + 31u) & ~31u;
-    aligned_height = (height + 31u) & ~31u;
-    frame_bytes = (uint64_t)aligned_width * aligned_height * 3u / 2u;
     slots = budget_bytes / frame_bytes;
     if (slots > 32)
         slots = 32;

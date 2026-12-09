@@ -9,23 +9,38 @@
 #include <string.h>
 
 enum { BACK, BRIGHTNESS, LOW_BATTERY, SKIP_INTRO, HIDE_OVERLAY, MODE,
-       INTERVAL, THEME, USB_MENU, FIDO, FORMAT, FACTORY, REBOOT,
+       INTERVAL, THEME,
+#if !EPASS_PLATFORM_F1C
+       BOOT_MODE, CLOCK,
+#endif
+       USB_MENU, FIDO, FORMAT, FACTORY, REBOOT,
        ITEM_COUNT, VISIBLE = 7 };
 
 static const char *const names[] = {
     "返回主菜单", "屏幕亮度", "低电量自动关机", "跳过入场动画", "不显示信息层",
-    "切换模式", "自动切换间隔", "主题", "USB 模式", "FIDO 令牌",
+    "切换模式", "自动切换间隔", "主题",
+#if !EPASS_PLATFORM_F1C
+    "启动选项", "日期和时间",
+#endif
+    "USB 模式", "FIDO 令牌",
     "格式化数据盘", "恢复出厂", "重启系统"
 };
 static const char *const notes[] = {
     "", "屏幕背光档位。", "电量不足时自动关机。", "切换干员时直接进入循环播放。",
     "切换干员时隐藏附加信息层。", "干员之间的切换方式。", "自动切换时的等待时间。",
-    "更换所有菜单的配色。", "选择 USB 模式，连接电脑时自动启用。",
+    "更换所有菜单的配色。",
+#if !EPASS_PLATFORM_F1C
+    "设置下次开机的启动画面。", "设置本机时间和连接时的自动校时。",
+#endif
+    "选择 USB 模式，连接电脑时自动启用。",
     "查看、删除、导入或导出本机通行密钥。",
     "清除数据盘中的全部内容。", "清空设置和应用，回到出厂状态。", "立即重启设备。"
 };
 static const char *const modes[] = { "顺序播放", "随机播放", "手动切换" };
 static const char *const intervals[] = { "1 分钟", "3 分钟", "5 分钟", "10 分钟", "30 分钟" };
+#if !EPASS_PLATFORM_F1C
+static const char *const boot_modes[] = {"仅显示 Logo", "标准信息", "滚动日志"};
+#endif
 static struct {
     lv_obj_t *root, *panel, *row[VISIBLE], *name[VISIBLE], *value[VISIBLE], *note, *count;
     lv_obj_t *track[VISIBLE], *thumb[VISIBLE];
@@ -34,6 +49,10 @@ static struct {
     int first_control;
     int values[ITEM_COUNT];
     int focus, draft;
+#if !EPASS_PLATFORM_F1C
+    int boot_active;
+    lv_obj_t *boot_hint;
+#endif
     ui_usb_menu_t usb_menu;
 } ui;
 
@@ -58,6 +77,9 @@ static int maximum(int item)
     case MODE: return 2;
     case INTERVAL: return 4;
     case THEME: return ui_theme_count() - 1;
+#if !EPASS_PLATFORM_F1C
+    case BOOT_MODE: return 2;
+#endif
     default: return 1;
     }
 }
@@ -70,6 +92,9 @@ static const char *value_text(int item, int value, char *out, size_t size)
     case MODE: return modes[LV_CLAMP(0, value, 2)];
     case INTERVAL: return intervals[LV_CLAMP(0, value, 4)];
     case THEME: return ui_theme_name(value);
+#if !EPASS_PLATFORM_F1C
+    case BOOT_MODE: return value >= 0 && value <= 2 ? boot_modes[value] : "未知";
+#endif
     case BACK: return "‹";
     default: return "›";
     }
@@ -107,6 +132,14 @@ static void render_list(void)
         hf_row_selected(ui.row[i], item == ui.focus);
     }
     const char *note = notes[ui.focus];
+#if !EPASS_PLATFORM_F1C
+    char boot_note[128];
+    if (ui.focus == BOOT_MODE) {
+        const char *active = value_text(BOOT_MODE, ui.boot_active, NULL, 0);
+        snprintf(boot_note, sizeof(boot_note), "本次启动：%s。更改后，关机再开机生效。", active);
+        note = boot_note;
+    }
+#endif
     if (ui.focus == USB_MENU) {
         if (ui.usb_menu == UI_USB_MENU_PENDING) note = "正在打开 USB 模式选单…";
         if (ui.usb_menu == UI_USB_MENU_FAILED) note = "无法打开 USB 模式选单。";
@@ -127,6 +160,9 @@ static void close_editor(bool restore)
         ui.preview = false;
     }
     if (ui.editor) { lv_obj_delete(ui.editor); ui.editor = NULL; }
+#if !EPASS_PLATFORM_F1C
+    ui.boot_hint = NULL;
+#endif
     ui.number = NULL;
     ui.fill = NULL;
 }
@@ -182,6 +218,13 @@ static void open_editor(void)
         hf_center_label(option, 10, 22);
         hf_row_selected(row, i == ui.draft);
     }
+#if !EPASS_PLATFORM_F1C
+    if (ui.focus == BOOT_MODE) {
+        ui.boot_hint = hf_label(ui.editor, 16, 224, 290, UI_FONT_BODY,
+                               "标准信息为默认档。滚动日志显示各阶段的启动输出。关机再开机后生效。");
+        lv_label_set_long_mode(ui.boot_hint, LV_LABEL_LONG_WRAP);
+    }
+#endif
     hf_label_unclipped(ui.editor, 16, 403, 290, UI_FONT_UI, "轻触保存　长按取消");
 }
 
@@ -221,15 +264,33 @@ bool screen_settings_key(uint32_t key)
         ui.focus = LV_CLAMP(0, ui.focus + step, ITEM_COUNT - 1);
     } else if (key == LV_KEY_ENTER) {
         if (ui.editor) {
+#if !EPASS_PLATFORM_F1C
+            if (ui.focus == BOOT_MODE) {
+                if (!ui_backend_boot_mode_save(ui.draft)) {
+                    lv_label_set_text(ui.boot_hint, "保存失败，请重试。长按可取消。");
+                    return true;
+                }
+                ui.values[BOOT_MODE] = ui.draft;
+            }
+#endif
             if (ui.focus == BRIGHTNESS) save();
             close_editor(false);
             if (ui.focus != BRIGHTNESS) save();
         } else {
             switch (ui.focus) {
+#if !EPASS_PLATFORM_F1C
+            case BOOT_MODE:
+                ui.draft = ui.values[BOOT_MODE] < 0 ? 1 : ui.values[BOOT_MODE];
+                open_editor();
+                return true;
+#endif
             case BACK: screen_show(SCREEN_MAINMENU); return true;
             case LOW_BATTERY: ui_backend_lowbat_trip_set(!current(LOW_BATTERY)); break;
             case SKIP_INTRO: ui_backend_no_intro_set(!current(SKIP_INTRO)); break;
             case HIDE_OVERLAY: ui_backend_no_overlay_set(!current(HIDE_OVERLAY)); break;
+#if !EPASS_PLATFORM_F1C
+            case CLOCK: screen_show(SCREEN_CLOCK); return true;
+#endif
             case USB_MENU: ui.usb_menu = ui_backend_usb_menu_open(); break;
             case FIDO: screen_show(SCREEN_FIDO); return true;
             case FORMAT: screen_maintain_open(MAINTAIN_FORMAT); screen_show(SCREEN_MAINTAIN); return true;
@@ -251,6 +312,11 @@ static void enter(lv_event_t *e)
     (void)e;
     lv_group_remove_all_objs(screens_group());
     close_editor(true);
+#if !EPASS_PLATFORM_F1C
+    ui.boot_active = ui_backend_boot_mode_active();
+    int saved = ui_backend_boot_mode_last_saved();
+    ui.values[BOOT_MODE] = saved < 0 ? ui.boot_active : saved;
+#endif
     render_list();
 }
 

@@ -1,5 +1,6 @@
 #include "screen_usbselect.h"
 
+#include "apps/apps.h"
 #include "screen_common.h"
 #include "screen_manager.h"
 #include "styles.h"
@@ -14,13 +15,15 @@
 
 #define EPASS_WEB_URL "https://epm.iccmc.cc"
 
+enum { USB_DISPLAY = 4 };
 static const struct {
-    uix_usb_choice_t choice;
+    uint32_t choice;
     const char *text;
 } options[] = {
     {UIX_USB_CHOICE_EPASS, "管理 APP"},
     {UIX_USB_CHOICE_FIDO, "FIDO 密钥"},
     {UIX_USB_CHOICE_MTP, "文件 / MTP"},
+    {USB_DISPLAY, "USB 副屏"},
     {UIX_USB_CHOICE_CHARGE_ONLY, "仅充电"},
 };
 enum { OPTION_COUNT = sizeof(options) / sizeof(options[0]) };
@@ -44,7 +47,7 @@ static uint32_t current_mode_bit(void)
     return (self.func_mask >> UIX_USB_CURRENT_SHIFT) & UIX_USB_MODE_MASK;
 }
 
-static void show_brief(uix_usb_choice_t choice)
+static void show_brief(uint32_t choice)
 {
     const char *title = "";
     const char *body = "";
@@ -71,6 +74,10 @@ static void show_brief(uix_usb_choice_t choice)
         title = "文件 / MTP";
         body = "插入后，电脑会把数据盘当成移动磁盘，可以直接拷入、拷出文件。";
         break;
+    case USB_DISPLAY:
+        title = "USB 副屏";
+        body = "把本机用作电脑的副屏。选择后，在电脑上打开 EPASS_DISPLAY 光盘并启动 epass-cast。";
+        break;
     case UIX_USB_CHOICE_CHARGE_ONLY:
         title = "仅充电";
         body = "只为本机充电。";
@@ -87,6 +94,8 @@ static void apply_options(void)
     if (!self.summary) return;
     uint32_t mask = self.func_mask & UIX_USB_MODE_MASK;
     if (!mask) mask = UIX_USB_MODE_MASK;
+    if ((self.func_mask & UIX_USB_SELECT_CONNECTED) && apps_usb_display_available())
+        mask |= 1u << USB_DISPLAY;
     uint32_t selected = current_mode_bit();
     bool manual = (self.func_mask & UIX_USB_SELECT_MANUAL) != 0;
     int summary_height = manual ? 49 : 76;
@@ -158,13 +167,21 @@ static void finish(uix_state_t state, uint32_t choice)
 
 static void on_pick(lv_event_t *e)
 {
-    finish(UIX_CONFIRMED, (uint32_t)(uintptr_t)lv_event_get_user_data(e));
+    uint32_t choice = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    if (choice == USB_DISPLAY) {
+        if (apps_launch_usb_display() == 0)
+            uix_session_finish(self.session_id, UIX_CANCELLED, 0);
+        else
+            lv_label_set_text(self.brief_body, "无法打开 USB 副屏。");
+        return;
+    }
+    finish(UIX_CONFIRMED, choice);
 }
 
 static void on_brief_focus(lv_event_t *e)
 {
     if (lv_event_get_code(e) != LV_EVENT_FOCUSED) return;
-    show_brief((uix_usb_choice_t)(uintptr_t)lv_event_get_user_data(e));
+    show_brief((uint32_t)(uintptr_t)lv_event_get_user_data(e));
 }
 
 void screen_usbselect_escape(void)

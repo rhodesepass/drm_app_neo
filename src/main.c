@@ -123,10 +123,6 @@ int video_layer_ensure_mount(int src_w, int src_h){
     return 0;
 }
 
-void mount_video_layer_callback(void *userdata,bool is_last){
-    mediaplayer_remount_video_layer(&g_mediaplayer);
-}
-
 
 // ============ 组件依赖关系： ============
 // LayerAnimation 依赖 PRTS定时器 与 drm warpper
@@ -142,9 +138,9 @@ void mount_video_layer_callback(void *userdata,bool is_last){
 // 3. settings
 // 4. layer animation
 // 5. mediaplayer
-// 6. cacheassets
-// 7. overlay
-// 8. prts
+// 6. overlay
+// 7. prts
+// 8. cacheassets
 // 9. apps
 // 10. lvgl_drm_warp
 
@@ -213,28 +209,6 @@ int main(int argc, char *argv[]){
         return -1;
     }
 
-    // mediaplayer_set_video(&g_mediaplayer, "/assets/MS/loop.mp4");
-    // mediaplayer_start(&g_mediaplayer);
-
-    // ============ 缓冲素材 初始化 ===============
-    // 原计划是用video层的buffer来缓存素材，但这样会导致第一次切换的时候闪烁，挺难看的...
-    // 单独开了一个buffer
-    uint8_t* cache_buf = malloc(CACHED_ASSETS_MAX_SIZE);
-    if(!cache_buf){
-        log_error("failed to allocate cache buffer");
-        drm_warpper_destroy(&g_drm_warpper);
-        return -1;
-    }
-    cacheassets_init(&g_cacheassets, cache_buf, CACHED_ASSETS_MAX_SIZE);
-    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_AK_BAR, (char *)respath(CACHED_ASSETS_FILE_AK_BAR));
-    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_BTM_LEFT_BAR, (char *)respath(CACHED_ASSETS_FILE_BTM_LEFT_BAR));
-    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_LEFT_RECT, (char *)respath(CACHED_ASSETS_FILE_TOP_LEFT_RECT));
-    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_LEFT_RHODES, (char *)respath(CACHED_ASSETS_FILE_TOP_LEFT_RHODES));
-    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_RIGHT_BAR, (char *)respath(CACHED_ASSETS_FILE_TOP_RIGHT_BAR));
-    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_RIGHT_ARROW, (char *)respath(CACHED_ASSETS_FILE_TOP_RIGHT_ARROW));
-
-    log_info("Cached assets: %d", g_cacheassets.curr_size);
-
     // ============ OVERLAY 初始化 ===============
     if (drm_warpper_init_layer(
         &g_drm_warpper,
@@ -257,6 +231,21 @@ int main(int argc, char *argv[]){
     // ============ PRTS 初始化===============
     prts_init(&g_prts, &g_overlay);
 
+    // 内建前景条仅在干员信息层出现时使用，读盘可以与视频播放重叠。
+    uint8_t* cache_buf = malloc(CACHED_ASSETS_MAX_SIZE);
+    if(!cache_buf){
+        log_error("failed to allocate cache buffer");
+        return -1;
+    }
+    cacheassets_init(&g_cacheassets, cache_buf, CACHED_ASSETS_MAX_SIZE);
+    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_AK_BAR, (char *)respath(CACHED_ASSETS_FILE_AK_BAR));
+    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_BTM_LEFT_BAR, (char *)respath(CACHED_ASSETS_FILE_BTM_LEFT_BAR));
+    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_LEFT_RECT, (char *)respath(CACHED_ASSETS_FILE_TOP_LEFT_RECT));
+    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_LEFT_RHODES, (char *)respath(CACHED_ASSETS_FILE_TOP_LEFT_RHODES));
+    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_RIGHT_BAR, (char *)respath(CACHED_ASSETS_FILE_TOP_RIGHT_BAR));
+    cacheassets_put_asset(&g_cacheassets, CACHE_ASSETS_TOP_RIGHT_ARROW, (char *)respath(CACHED_ASSETS_FILE_TOP_RIGHT_ARROW));
+    log_info("Cached assets: %d", g_cacheassets.curr_size);
+
     // ============ APPS 初始化 ===============
     if (apps_init(&g_apps, &g_prts) != 0) return 1;
 
@@ -264,6 +253,7 @@ int main(int argc, char *argv[]){
         log_error("LVGL initialization failed; leaving BMC in recovery-safe mode");
         return 1;
     }
+    if(prts_ui_ready(&g_prts) != 0) return 1;
 
 
     // ============ 主循环 ===============
@@ -286,6 +276,7 @@ int main(int argc, char *argv[]){
 
     /* cleanup */
     log_info("==> Shutting down EPass DRM APP!");
+    prts_stop(&g_prts);
     // overlay 的清理依赖定时器投递 worker，必须在销毁 timer 前完成。
     overlay_abort(&g_overlay);
     prts_timer_destroy(&g_prts_timer);

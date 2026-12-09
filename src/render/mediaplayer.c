@@ -31,6 +31,9 @@
 #include "render/video_memory_budget.h"
 #include <srgnvdec/stream.h>
 #include <srgnvdec/playback.h>
+#if !EPASS_PLATFORM_F1C
+#include "render/video_d1s_buffers.h"
+#endif
 /*
  * 链错配置的库时控制结构体布局对不上，编译器不会吭声，真机上才炸 —— CMake
  * 已在 configure 期校验过一道，这里再挡住绕过 CMake 的手写构建。
@@ -65,6 +68,7 @@ typedef struct {
     bool               smooth_q_ready;
     pthread_t          pacer_thread;
     bool               pacer_started;
+    bool               has_started_movie;
     unsigned int       smooth_bufs;
 } mp_dev_priv_t;
 
@@ -179,15 +183,26 @@ static int mp_playback_cancel(void *arg)
     return stop;
 }
 
-static void mp_playback_error(mediaplayer_t *mp)
+static int mp_stream_error(int rc)
+{
+    if (rc == SRGNVDEC_STREAM_UNSUPPORTED) return MP_PLAY_UNSUPPORTED;
+    if (rc == SRGNVDEC_STREAM_LIMIT) return MP_PLAY_LIMIT;
+    if (rc == SRGNVDEC_STREAM_SOURCE_LOST) return MP_PLAY_SOURCE_LOST;
+    return MP_PLAY_ERROR;
+}
+
+static void mp_playback_error(mediaplayer_t *mp, int result)
 {
     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
 
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     if (!mp->thread.requested_stop) {
         mp->thread.state |= MEDIAPLAYER_DECODER_ERROR;
+        if (result == MP_PLAY_SOURCE_LOST)
+            mp->thread.state |= MEDIAPLAYER_SOURCE_LOST;
+        mp->thread.error_result = result;
         mp->thread.requested_stop = 1;
-        log_error("playback clock/audio failed");
+        log_error("playback stopped: %s (code %d)", mp->input_path, result);
     }
     pthread_rwlock_unlock(&mp->thread.rwlock);
     srgnvdec_playback_pause(p->playback, true);
@@ -203,6 +218,13 @@ static drm_warpper_queue_item_t *mp_make_frame_item(mediaplayer_t *mp,
                                                     struct vdec_frame *f)
 {
     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
+    // 只把真正输出过的槽导入 DRM，首帧无需等待整个解码池建立 FB。
+    if (!p->fb_ids[f->slot] &&
+        drm_warpper_import_dmabuf_fb(mp->drm_warpper, f->dmabuf_fd,
+                                     f->width, f->height, f->bytesperline, f->uv_offset,
+                                     &p->fb_ids[f->slot], &p->gem_handles[f->slot]) < 0)
+        return NULL;
+
     mp_timed_item_t *timed = calloc(1, sizeof(*timed));
     drm_warpper_queue_item_t *item = timed ? &timed->item : NULL;
 
@@ -264,7 +286,7 @@ static void *mp_pacer_thread(void *param)
             if (rc != 0) {
                 if (rc < 0) {
                     draining = true;
-                    mp_playback_error(mp);
+                    mp_playback_error(mp, MP_PLAY_UNAVAILABLE);
                     spsc_bq_close(&p->smooth_q);
                 }
                 /* DPB 归还仍由解码线程执行；该队列能容下整个输出池。 */
@@ -313,6 +335,7 @@ static void *mp_decode_thread(void *param)
     mp_dev_priv_t *p = (mp_dev_priv_t *)mp->priv;
     unsigned int sample_idx = 0;
     bool pending_flush = false;
+    int failure = 0;
     int out;
 
     log_info("==> mp_decode Thread Started! dur=%uus samples=%u",
@@ -380,12 +403,12 @@ static void *mp_decode_thread(void *param)
                 log_warn("slow decode_au %lldus @%u",
                          decode_us, sample_idx);
 #endif
-            if (rc == SRGNVDEC_STREAM_SOURCE_LOST)
-                goto source_lost;
             if (rc == SRGNVDEC_STREAM_AGAIN)
                 break;
-            if (rc < 0)
+            if (rc < 0) {
+                failure = rc;
                 goto decode_error;
+            }
             sample_idx++;
             if (rc > 0)
                 continue;
@@ -444,7 +467,7 @@ static void *mp_decode_thread(void *param)
                 mp->items_in_flight--;
                 free(item);
                 if (wait_rc < 0) {
-                    mp_playback_error(mp);
+                    mp_playback_error(mp, MP_PLAY_UNAVAILABLE);
                     break;
                 }
                 continue;
@@ -463,22 +486,11 @@ static void *mp_decode_thread(void *param)
     return NULL;
 
 decode_error:
-    mp_playback_error(mp);
+    mp_playback_error(mp, failure ? mp_stream_error(failure) : MP_PLAY_UNAVAILABLE);
     pthread_rwlock_wrlock(&mp->thread.rwlock);
-    mp->thread.state |= MEDIAPLAYER_DECODER_ERROR | MEDIAPLAYER_DECODER_EXIT;
+    mp->thread.state |= MEDIAPLAYER_DECODER_EXIT;
     pthread_rwlock_unlock(&mp->thread.rwlock);
-    log_error("==> mp_decode Thread Ended (error)!");
-    pthread_exit(NULL);
-    return NULL;
-
-source_lost:
-    mp_playback_error(mp);
-    /* 片源(通常 SD 上的视频)读取失败：干净停解码，额外置 SOURCE_LOST 供上层区分 */
-    pthread_rwlock_wrlock(&mp->thread.rwlock);
-    mp->thread.state |= MEDIAPLAYER_SOURCE_LOST | MEDIAPLAYER_DECODER_ERROR | MEDIAPLAYER_DECODER_EXIT;
-    pthread_rwlock_unlock(&mp->thread.rwlock);
-    log_error("==> mp_decode Thread Ended (source lost)!");
-    pthread_exit(NULL);
+    if (failure) log_error("decode stopped at sample %u (code %d)", sample_idx, failure);
     return NULL;
 }
 
@@ -587,6 +599,40 @@ static bool mp_detect_yflip(void)
     return cached;
 }
 
+#if !EPASS_PLATFORM_F1C
+static int mp_d1s_buffers(mediaplayer_t *mp, const struct srgnvdec_stream_info *info,
+                          unsigned out_size, struct video_d1s_buffers *plan)
+{
+    mp_dev_priv_t *p = mp->priv;
+    FILE *f = fopen(SYSINFO_MEMINFO_PATH, "r");
+    char line[128];
+    unsigned long available_kb = 0;
+    if (f) {
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "MemAvailable: %lu kB", &available_kb) == 1)
+                break;
+        fclose(f);
+    }
+    // 此机 VE 通过 IOMMU 使用系统 RAM，启动参数 cma=0。
+    uint64_t available = (uint64_t)available_kb * 1024;
+    unsigned nv12_budget = atomic_load(&mp->capture_nv12_budget);
+    int rc = video_d1s_plan_buffers(info, out_size, !vdec_transform_is_identity(&p->tform),
+                                    mp_smooth_bufs(), nv12_budget, available, plan);
+    if (rc == SRGNVDEC_STREAM_UNSUPPORTED) {
+        log_error("refused %s: unsupported D1s stream parameters (%ux%u)",
+                  mp->input_path, info->coded_width, info->coded_height);
+    } else if (rc < 0) {
+        log_error("refused %s %ux%u: refs=%u reorder=%u floor=%u DMA=%llu KiB, "
+                  "MemAvailable=%lu KiB reserve=%u KiB NV12 limit=%u KiB",
+                  mp->input_path, info->coded_width, info->coded_height,
+                  info->max_ref_frames, info->reorder_depth, info->capture_floor,
+                  (unsigned long long)(plan->bytes / 1024), available_kb,
+                  VDEC_RAM_RESERVE_D1S / 1024, nv12_budget / 1024);
+    }
+    return rc;
+}
+#endif
+
 /* play_video/start 的公共段：input_path 已就绪 */
 static int mp_prepare_and_spawn(mediaplayer_t *mp)
 {
@@ -594,13 +640,13 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     const struct srgnvdec_stream_info *info;
     struct srgnvdec_stream_config stream_config;
     unsigned int cap_count;
-    unsigned int out_size, cap_floor, pp_out_count;
-    unsigned int i;
+    unsigned int out_size, pp_out_count;
+    int result = MP_PLAY_UNAVAILABLE;
 
     /* 头文件宏与库实际编的 uapi 对账；错配 = 控制集布局错位，启动即拦 */
     if (!srgnvdec_abi_ok()) {
         log_error("srgnvdec ABI mismatch: lib uapi != compile-time macros");
-        return -1;
+        return MP_PLAY_UNAVAILABLE;
     }
 
     /* 先清上一会话的错误位:失败路径直接 return -1 不会走到下面,残留的
@@ -617,45 +663,37 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
         return 0;
     }
 
-    if (srgnvdec_stream_open(&p->stream, mp->input_path, &info) < 0) {
-        log_error("stream open err: %s", mp->input_path);
-        return -1;
+    int rc = srgnvdec_stream_open(&p->stream, mp->input_path, &info);
+    if (rc < 0) {
+        log_error("stream open err: %s (code %d)", mp->input_path, rc);
+        return mp_stream_error(rc);
     }
     mp->session_gen++;
     mp->session_open = true;
-    {
-        struct srgnvdec_playback_config playback_config = {
-            .audio = SRGNVDEC_HAVE_AAC && !EPASS_PLATFORM_F1C,
-        };
-
-        if (srgnvdec_playback_open(&p->playback, mp->input_path,
-                                   &playback_config) < 0) {
-            log_error("playback open err: %s", strerror(errno));
-            goto error;
-        }
-    }
     p->info = *info;
     mp->frame_width = (int)info->coded_width;
     mp->frame_height = (int)info->coded_height;
     mp->display_width = (int)info->display_width;
     mp->display_height = (int)info->display_height;
     mp->frame_duration_us = info->frame_duration_us;
-    cap_count = info->capture_buffers;
-    cap_floor = info->capture_floor;
     out_size = info->codec == SRGNVDEC_STREAM_CODEC_H265 ?
                VDEC_OUTPUT_BUF_SIZE_H265 : VDEC_OUTPUT_BUF_SIZE;
     if (info->codec == SRGNVDEC_STREAM_CODEC_H265)
-        out_size=video_hevc_output_size(info->max_au_size,out_size);
+        out_size = video_hevc_output_size(info->max_au_size, out_size);
+    if (info->max_au_size > out_size) {
+        log_error("refused %s: largest AU %u bytes, OUTPUT limit %u bytes",
+                  mp->input_path, info->max_au_size, out_size);
+        result = MP_PLAY_LIMIT;
+        goto error;
+    }
 
     /* 目前 app 只有倒装补偿一种变换;attach 时由库校验布局可行性 */
     memset(&p->tform, 0, sizeof(p->tform));
     p->tform.vflip = mp_detect_yflip();
 
-    // 解码前记录挂载几何(惰性：plane 由显示线程随首帧启用)。
-    // 此时旧线程已 join、plane 已 disable，几何更新无并发帧提交
-    if (video_layer_ensure_mount(mp->display_width, mp->display_height) < 0)
-        goto error;
-
+#if EPASS_PLATFORM_F1C
+    cap_count = info->capture_buffers;
+    unsigned cap_floor = info->capture_floor;
     {
         unsigned int cap_max =
             (unsigned int)mp->frame_width * mp->frame_height >=
@@ -677,24 +715,6 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
             p->smooth_bufs = 0;
         else if (cap_count + p->smooth_bufs + 1 > VDEC_PP_MAX_FRAMES)
             p->smooth_bufs = VDEC_PP_MAX_FRAMES - cap_count - 1;
-#if !EPASS_PLATFORM_F1C
-        unsigned int capture_budget=atomic_load(&mp->capture_nv12_budget);
-        if (capture_budget) {
-            unsigned int limit=0, old_base=cap_count, old_smooth=p->smooth_bufs;
-            // H.264 的库 floor 是通用下限，不代表该码流的参考集；保留原先选定的 base。
-            unsigned int minimum=info->codec==SRGNVDEC_STREAM_CODEC_H264 ? cap_count : cap_floor;
-            if (video_limit_nv12_capture(info->coded_width,info->coded_height,minimum,
-                    capture_budget,&cap_count,&p->smooth_bufs,&limit)<0) {
-                log_error("DPB floor %u cannot fit the Spine %u MiB NV12 pool (%ux%u)",
-                          minimum,capture_budget/(1024*1024),
-                          info->coded_width,info->coded_height);
-                goto error;
-            }
-            if (old_base!=cap_count || old_smooth!=p->smooth_bufs)
-                log_warn("Spine video memory budget: base %u->%u smooth %u->%u cap_limit=%u floor=%u",
-                         old_base,cap_count,old_smooth,p->smooth_bufs,limit,cap_floor);
-        }
-#endif
         cap_count += p->smooth_bufs + (p->smooth_bufs != 0);
     }
 
@@ -712,6 +732,39 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
         else
             cap_count = cap_floor;
     }
+#else
+    struct video_d1s_buffers plan = {0};
+    rc = mp_d1s_buffers(mp, info, out_size, &plan);
+    if (rc < 0) {
+        result = mp_stream_error(rc);
+        goto error;
+    }
+#endif
+
+    struct srgnvdec_playback_config playback_config = {
+        .audio = SRGNVDEC_HAVE_AAC && !EPASS_PLATFORM_F1C,
+    };
+    if (srgnvdec_playback_open(&p->playback, mp->input_path, &playback_config) < 0) {
+        log_error("playback open err: %s", strerror(errno));
+        goto error;
+    }
+#if !EPASS_PLATFORM_F1C
+    // AAC 索引和音频缓冲也驻留 RAM，打开后再按剩余空间定视频池。
+    if (srgnvdec_playback_has_audio(p->playback)) {
+        rc = mp_d1s_buffers(mp, info, out_size, &plan);
+        if (rc < 0) {
+            result = mp_stream_error(rc);
+            goto error;
+        }
+    }
+    cap_count = plan.capture;
+    pp_out_count = plan.pp;
+    p->smooth_bufs = plan.smooth;
+    log_info("D1s video buffers: %llu KiB DMA, capture=%u pp=%u smooth=%u",
+             (unsigned long long)(plan.bytes / 1024), cap_count, pp_out_count, plan.smooth);
+#endif
+    if (video_layer_ensure_mount(mp->display_width, mp->display_height) < 0)
+        goto error;
 
     /* 待发帧占 ring、解码线程和 pacer 手中三处，预算已计入。 */
     if (p->smooth_bufs) {
@@ -730,8 +783,12 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     stream_config.output_buffers = VDEC_OUTPUT_BUF_COUNT;
     stream_config.output_buffer_size = out_size;
     stream_config.slow_threshold_us = mp_slow_threshold_us(mp);
-    if (srgnvdec_stream_start(p->stream, &stream_config) < 0)
+    stream_config.prefetch_nand_startup = !EPASS_PLATFORM_F1C && !p->has_started_movie;
+    rc = srgnvdec_stream_start(p->stream, &stream_config);
+    if (rc < 0) {
+        result = mp_stream_error(rc);
         goto error;
+    }
 
     if (srgnvdec_stream_attach_pp(p->stream, &p->tform, pp_out_count) < 0) {
         log_error("pp attach failed (transform rot%u%s%s)", p->tform.rot,
@@ -740,7 +797,6 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
         goto error;
     }
 
-    /* FB 建在活动池上(PP 开 = 旋转输出池,关 = 解码 cap 池),代码不分叉 */
     {
         struct vdec_out_geom g;
 
@@ -749,17 +805,8 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
             /* drm_warpper 的视频层不带 src 偏移;真旋转需求出现时再扩 */
             log_error("pp rect offset %u,%u unsupported by display path",
                       g.rect_x, g.rect_y);
+            result = MP_PLAY_UNSUPPORTED;
             goto error;
-        }
-        for (i = 0; i < srgnvdec_stream_output_count(p->stream); i++) {
-            if (drm_warpper_import_dmabuf_fb(mp->drm_warpper,
-                                             srgnvdec_stream_output_dmabuf(
-                                                 p->stream, i),
-                                             g.width, g.height,
-                                             g.bytesperline, g.uv_offset,
-                                             &p->fb_ids[i],
-                                             &p->gem_handles[i]) < 0)
-                goto error;
         }
     }
 
@@ -790,6 +837,7 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
         goto error;
     }
 
+    p->has_started_movie = true;
     return 0;
 
 error:
@@ -801,7 +849,7 @@ error:
     }
     p->smooth_bufs = 0;
     mp_close_session(mp);
-    return -1;
+    return result;
 }
 
 static pthread_mutex_t play_gate = PTHREAD_MUTEX_INITIALIZER;
@@ -833,7 +881,7 @@ bool mediaplayer_playback_held(const mediaplayer_t *mp)
     return atomic_load(&play_held) != 0;
 }
 
-int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
+int mediaplayer_play_video(mediaplayer_t *mp, const char *file, bool prts_owned)
 {
     int ret;
     if (!mp || !file) {
@@ -844,17 +892,18 @@ int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
     pthread_mutex_lock(&play_gate);
     if (atomic_load(&play_held)) {
         pthread_mutex_unlock(&play_gate);
-        return -1;
+        return MP_PLAY_BUSY;
     }
     if (atomic_load(&mp->running)) {
         pthread_mutex_unlock(&play_gate);
         log_error("mediaplayer is running");
-        return -1;
+        return MP_PLAY_BUSY;
     }
 
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     snprintf(mp->input_path, sizeof(mp->input_path), "%s", file);
     pthread_rwlock_unlock(&mp->thread.rwlock);
+    mp->prts_owned = prts_owned;
 
     ret = mp_prepare_and_spawn(mp);
     pthread_mutex_unlock(&play_gate);
@@ -965,6 +1014,7 @@ int mediaplayer_start(mediaplayer_t *mp)
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     snprintf(mp->input_path, sizeof(mp->input_path), "%s", mp->video_path);
     pthread_rwlock_unlock(&mp->thread.rwlock);
+    mp->prts_owned = false;
 
     ret = mp_prepare_and_spawn(mp);
     pthread_mutex_unlock(&play_gate);
@@ -1000,14 +1050,23 @@ bool mediaplayer_source_lost(mediaplayer_t *mp)
     return lost;
 }
 
-bool mediaplayer_decode_error(mediaplayer_t *mp)
+int mediaplayer_reap_decode_error(mediaplayer_t *mp, char *prts_path, size_t path_size)
 {
-    int state;
-    if (!mp)
-        return false;
+    int result = 0;
+    if (path_size) prts_path[0] = '\0';
+    if (!mp || !atomic_load(&mp->running))
+        return 0;
+    pthread_mutex_lock(&play_gate);
     pthread_rwlock_rdlock(&mp->thread.rwlock);
-    state = mp->thread.state;
+    if (atomic_load(&mp->running) && (mp->thread.state & MEDIAPLAYER_DECODER_ERROR) &&
+        !(mp->thread.state & MEDIAPLAYER_SOURCE_LOST))
+        result = mp->thread.error_result;
     pthread_rwlock_unlock(&mp->thread.rwlock);
-    return (state & MEDIAPLAYER_DECODER_ERROR) &&
-           !(state & MEDIAPLAYER_SOURCE_LOST);
+    if (result) {
+        if (mp->prts_owned && path_size)
+            snprintf(prts_path, path_size, "%s", mp->input_path);
+        stop_playback(mp);
+    }
+    pthread_mutex_unlock(&play_gate);
+    return result;
 }

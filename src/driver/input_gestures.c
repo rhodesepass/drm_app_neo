@@ -59,14 +59,14 @@ void touch_gesture_cancel(touch_gesture_t *s)
 
 input_action_t touch_gesture_frame(touch_gesture_t *s, bool down, int x,
                                    unsigned flags, uint32_t now, bool shutdown,
-                                   int *steps)
+                                   bool extra_hold, int *steps)
 {
     *steps = 0;
     if ((flags & (TOUCH_MULTI | TOUCH_CANCEL)) ||
         (down && !(flags & TOUCH_VALID))) touch_gesture_cancel(s);
     if (s->down && s->shutdown != shutdown) touch_gesture_cancel(s);
     if (!down) {
-        input_action_t action = INPUT_NONE;
+        input_action_t action = touch_gesture_tick(s, now);
         if (s->down && !s->blocked) {
             uint32_t elapsed = now - s->started;
             if (s->shutdown) {
@@ -85,6 +85,7 @@ input_action_t touch_gesture_frame(touch_gesture_t *s, bool down, int x,
     if (!s->down) {
         s->down = true;
         s->shutdown = shutdown;
+        s->extra_hold = extra_hold;
         s->started = now;
         s->start = s->last = x;
         s->remainder = s->max_offset = s->reverse = 0;
@@ -94,6 +95,7 @@ input_action_t touch_gesture_frame(touch_gesture_t *s, bool down, int x,
     if (s->blocked) return INPUT_NONE;
     int delta = x - s->last;
     s->last = x;
+    if (s->extra_hold && s->held) return INPUT_NONE;
     if (delta < 0) s->reverse -= delta;
     int offset = abs(x - s->start);
     if (offset > s->max_offset) s->max_offset = offset;
@@ -103,7 +105,16 @@ input_action_t touch_gesture_frame(touch_gesture_t *s, bool down, int x,
         *steps = s->remainder / TOUCH_NAV_STEP;
         s->remainder -= *steps * TOUCH_NAV_STEP;
     }
-    return INPUT_NONE;
+    return s->extra_hold ? touch_gesture_tick(s, now) : INPUT_NONE;
+}
+
+unsigned touch_hold_progress(const touch_gesture_t *s, uint32_t now)
+{
+    if (!s->down || s->blocked || s->moved || s->shutdown) return 0;
+    uint32_t elapsed = now - s->started;
+    uint32_t limit = s->extra_hold ? TOUCH_EXTRA_HOLD_MS : TOUCH_HOLD_MS;
+    if (elapsed > limit) elapsed = limit;
+    return elapsed * 100 / TOUCH_HOLD_MS;
 }
 
 int touch_shutdown_progress(const touch_gesture_t *s)
@@ -117,8 +128,10 @@ int touch_shutdown_progress(const touch_gesture_t *s)
 
 input_action_t touch_gesture_tick(touch_gesture_t *s, uint32_t now)
 {
-    if (!s->down || s->blocked || s->moved || s->held || s->shutdown ||
-        (uint32_t)(now - s->started) < TOUCH_HOLD_MS) return INPUT_NONE;
+    if (!s->down || s->blocked || s->moved || s->held || s->shutdown)
+        return INPUT_NONE;
+    uint32_t limit = s->extra_hold ? TOUCH_EXTRA_HOLD_MS : TOUCH_HOLD_MS;
+    if ((uint32_t)(now - s->started) < limit) return INPUT_NONE;
     s->held = true;
-    return INPUT_TOUCH_HOLD;
+    return s->extra_hold ? INPUT_TOUCH_EXTRA_HOLD : INPUT_TOUCH_HOLD;
 }

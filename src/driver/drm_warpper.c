@@ -320,6 +320,13 @@ static void* drm_warpper_display_thread(void *arg){
                     int64_t dt = now - vstat.last_us;
                     vstat.sum_us += dt;
                     if(dt > vstat.max_us) vstat.max_us = dt;
+                } else {
+                    static const char marker[] = "<7>epass_app_timing: first NV12 commit\n";
+                    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+                    if (fd >= 0) {
+                        write(fd, marker, sizeof(marker) - 1);
+                        close(fd);
+                    }
                 }
                 vstat.last_us = now;
                 vstat.commits++;

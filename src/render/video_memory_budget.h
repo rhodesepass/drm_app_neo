@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+uint64_t video_nv12_frame_bytes(unsigned width, unsigned height);
+
 /* limit is the budget's slot capacity, capped at 32. Failure leaves outputs intact. */
 int video_limit_nv12_capture(unsigned width, unsigned height, unsigned floor,
                              uint64_t budget_bytes, unsigned *base,

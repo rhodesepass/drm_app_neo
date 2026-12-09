@@ -12,14 +12,22 @@ enum { VISIBLE = 6, CMDLINE = UI_DEVICE_FIELD_COUNT + 1, COUNT = UI_DEVICE_FIELD
 static const char *const names[] = {
     "返回主菜单", "BMC 版本", "电源状态", "电池电量", "电池电压",
     "程序版本", "程序校验码", "程序生成时间", "内存", "操作系统",
-    "硬件型号", "启动方式", "启动参数"
+    "硬件型号",
+#if !EPASS_PLATFORM_F1C
+    "芯片型号：",
+#endif
+    "启动方式", "启动参数"
 };
 static const char *const notes[] = {
     "", "设备管理控制器固件版本。", "当前供电与充电状态。",
     "电池剩余电量。", "电池实时电压。", "当前运行的播放器版本。",
     "运行程序的 CRC32 校验码。", "播放器的编译时间。",
     "总内存、可用内存与空闲内存。", "当前系统名称与版本。",
-    "设备树中的硬件型号。", "本次从 NAND 或 SD 卡启动。",
+    "设备树中的硬件型号。",
+#if !EPASS_PLATFORM_F1C
+    "芯片型号及 SID 产品编号。",
+#endif
+    "本次从 NAND 或 SD 卡启动。",
     "内核启动参数。轻触查看全文。"
 };
 _Static_assert(sizeof(names) / sizeof(names[0]) == COUNT, "device row names");

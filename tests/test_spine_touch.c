@@ -16,13 +16,15 @@ static int test_clock_gettime(clockid_t clock_id, struct timespec *ts)
 static screen_id_t screen = SCREEN_SPINNER;
 static unsigned interactions, power_short, power_double, power_long, proceeds, cancels;
 static bool shutdown;
-static unsigned feedback_count, feedback_progress, keys;
+static unsigned feedback_count, feedback_progress, keys, extra_holds;
 static bool feedback_down;
 static int feedback_x;
 static uint32_t last_key;
 static key_enc_evdev_t context;
 
 screen_id_t screens_current(void) { return screen; }
+bool screens_supports_extra_hold(void) { return screen == SCREEN_OPLIST && !shutdown; }
+void screens_extra_hold(void) { assert(screens_supports_extra_hold()); ++extra_holds; }
 bool overlay_spine_interact(void) { ++interactions; return true; }
 bool screen_confirm_is_shutdown(void) { return shutdown; }
 void screens_touch_feedback(bool down, int position, unsigned progress)
@@ -76,6 +78,77 @@ static void read_at(input_backend_t *b, uint32_t time)
     assert(0 && "输入回放未排空");
 }
 
+static void check_extra_hold(input_backend_t *b, int fd)
+{
+    unsigned expected_keys = keys;
+    screen = SCREEN_OPLIST;
+    write_frame(fd, 8000, 400, true, TOUCH_VALID);
+    read_at(b, 8600);
+    assert(feedback_down && feedback_progress == 100 && keys == expected_keys && !extra_holds);
+    write_frame(fd, 8900, 403, true, TOUCH_VALID);
+    read_at(b, 8900);
+    assert(feedback_down && feedback_progress == 150);
+    write_frame(fd, 9199, 403, false, 0);
+    read_at(b, 9300);
+    ++expected_keys;
+    assert(!feedback_down && keys == expected_keys && last_key == LV_KEY_ESC && !extra_holds);
+
+    write_frame(fd, 10000, 400, true, TOUCH_VALID);
+    read_at(b, 11199);
+    assert(feedback_progress == 199 && !extra_holds);
+    read_at(b, 11200);
+    assert(feedback_down && feedback_progress == 200 && extra_holds == 1);
+    write_frame(fd, 11300, 800, true, TOUCH_VALID);
+    read_at(b, 12000);
+    assert(feedback_down && feedback_progress == 200 && keys == expected_keys && extra_holds == 1);
+    write_frame(fd, 12100, 800, false, 0);
+    read_at(b, 12100);
+    assert(!feedback_down && keys == expected_keys && extra_holds == 1);
+
+    write_frame(fd, 13000, 400, true, TOUCH_VALID);
+    write_frame(fd, 14200, 400, false, 0);
+    read_at(b, 14400);
+    assert(!feedback_down && keys == expected_keys && extra_holds == 2);
+    write_frame(fd, 15000, 400, true, TOUCH_VALID);
+    write_frame(fd, 15600, 400, false, 0);
+    read_at(b, 16500);
+    ++expected_keys;
+    assert(!feedback_down && keys == expected_keys && last_key == LV_KEY_ESC && extra_holds == 2);
+
+    write_frame(fd, 17000, 400, true, TOUCH_VALID);
+    write_frame(fd, 17700, 400 + TOUCH_MOVE_SLOP, true, TOUCH_VALID);
+    write_frame(fd, 17800, 400, true, TOUCH_VALID);
+    read_at(b, 18200);
+    assert(feedback_down && !feedback_progress && keys == expected_keys && extra_holds == 2);
+    write_frame(fd, 18300, 400, false, 0);
+    write_frame(fd, 19000, 400, true, TOUCH_VALID);
+    write_frame(fd, 19700, 400, true, TOUCH_CANCEL);
+    write_frame(fd, 20300, 400, false, 0);
+    read_at(b, 20300);
+    assert(!feedback_down && keys == expected_keys && extra_holds == 2);
+
+    write_frame(fd, 21000, 400, true, TOUCH_VALID);
+    read_at(b, 21800);
+    screen = SCREEN_SETTINGS;
+    read_at(b, 22200);
+    assert(!feedback_down && keys == expected_keys && extra_holds == 2);
+    write_frame(fd, 22300, 400, false, 0);
+    read_at(b, 22300);
+    assert(!feedback_down && keys == expected_keys && extra_holds == 2);
+
+    screen = SCREEN_OPLIST;
+    write_frame(fd, 23000, 400, true, TOUCH_VALID);
+    read_at(b, 24199);
+    write_frame(fd, 24201, 400 + TOUCH_NAV_STEP, true, TOUCH_VALID);
+    read_at(b, 24201);
+    ++expected_keys;
+    assert(feedback_down && !feedback_progress && keys == expected_keys &&
+           last_key == LV_KEY_RIGHT && extra_holds == 2);
+    write_frame(fd, 24300, 400 + TOUCH_NAV_STEP, false, 0);
+    read_at(b, 24300);
+    assert(!feedback_down && keys == expected_keys && extra_holds == 2);
+}
+
 static void check_evdev_frames(void)
 {
     int fd[2];
@@ -86,7 +159,7 @@ static void check_evdev_frames(void)
     b.sources[0] = (input_source_t){.fd = fd[0], .touch = true, .range = 1023};
     context.backend = &b;
     context.input_cb = capture_key;
-    screen = SCREEN_OPLIST;
+    screen = SCREEN_SETTINGS;
 
     write_frame(fd[1], 1000, 417, true, TOUCH_VALID);
     read_at(&b, 1000);
@@ -150,6 +223,7 @@ static void check_evdev_frames(void)
     assert(slide_seen == 255 && proceeds == done + 1);
     shutdown = false;
     sync_mode(&b);
+    check_extra_hold(&b, fd[1]);
     close(fd[0]);
     close(fd[1]);
 }
@@ -159,8 +233,8 @@ int main(void)
     input_backend_t b = {0};
     touch_gesture_t gesture = {0};
     int steps;
-    assert(touch_gesture_frame(&gesture, true, 500, TOUCH_VALID, 100, false, &steps) == INPUT_NONE);
-    input_action_t tap = touch_gesture_frame(&gesture, false, 500, 0, 200, false, &steps);
+    assert(touch_gesture_frame(&gesture, true, 500, TOUCH_VALID, 100, false, false, &steps) == INPUT_NONE);
+    input_action_t tap = touch_gesture_frame(&gesture, false, 500, 0, 200, false, false, &steps);
     assert(tap == INPUT_TOUCH_TAP);
     action(&b, tap);
     assert(interactions == 1 && b.pulse_count == 0);
@@ -170,6 +244,7 @@ int main(void)
     assert(interactions == 1 && b.pulse_count == 0);
 
     screen = SCREEN_OPLIST;
+    sync_mode(&b);
     action(&b, tap);
     assert(interactions == 1 && b.pulse_count == 1 && b.pulses[0] == LV_KEY_ENTER);
     action(&b, INPUT_TOUCH_HOLD);
@@ -197,6 +272,6 @@ int main(void)
     action(&b, INPUT_POWER_SHUTDOWN);
     assert(power_short == 1 && power_double == 1 && power_long == 1);
     check_evdev_frames();
-    puts("PASS: Spine 轻触、列表导航、触摸反馈、长按只返回一次、滑动与多点取消、关机输入");
+    puts("PASS: Spine 轻触、列表导航、两段长按与进度、滑动及切页取消、关机输入");
     return 0;
 }

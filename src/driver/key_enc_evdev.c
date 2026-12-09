@@ -20,6 +20,7 @@
 
 #define BITS(n) (((n) + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long)))
 #define PULSE_MAX 64
+enum { PULSE_EXTRA_HOLD = 0 };
 
 typedef struct {
     int fd;
@@ -36,6 +37,7 @@ typedef struct {
 typedef struct {
     input_source_t sources[KEY_ENC_EVDEV_MAX_FDS];
     uint32_t scan_at, boundary;
+    screen_id_t screen;
     bool shutdown, muted, invert, warned_legacy;
     uint32_t pulses[PULSE_MAX];
     int pulse_count;
@@ -206,6 +208,16 @@ static void barrier(input_backend_t *b)
 
 static void sync_mode(input_backend_t *b)
 {
+    screen_id_t screen = screens_current();
+    if (screen != b->screen) {
+        b->screen = screen;
+        b->pulse_count = 0;
+        screens_touch_feedback(false, 0, 0);
+        for (int i = 0; i < KEY_ENC_EVDEV_MAX_FDS; ++i) {
+            touch_gesture_t *g = &b->sources[i].gesture;
+            if (g->down) touch_gesture_cancel(g);
+        }
+    }
     bool shutdown = screen_confirm_is_shutdown();
     if (shutdown != b->shutdown || s_muted != b->muted) {
         barrier(b);
@@ -240,6 +252,9 @@ static void action(input_backend_t *b, input_action_t a)
         case INPUT_TOUCH_HOLD:
             if (screens_current() == SCREEN_SPINNER) break;
             pulse(b, LV_KEY_ESC);
+            break;
+        case INPUT_TOUCH_EXTRA_HOLD:
+            pulse(b, PULSE_EXTRA_HOLD);
             break;
         default: break;
     }
@@ -319,13 +334,14 @@ static void key_enc_evdev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
                     if (x > 1023) x = 1023;
                     if (b->invert) x = 1023 - x;
                     int steps;
+                    bool extra_hold = s->contact && !s->gesture.down && screens_supports_extra_hold();
                     input_action_t a = touch_gesture_frame(&s->gesture, s->contact, x,
-                        s->flags, stamp, b->shutdown, &steps);
+                        s->flags, stamp, b->shutdown, extra_hold, &steps);
                     if (b->shutdown)
                         screen_confirm_shutdown_slide(a == INPUT_TOUCH_DOWN_CONFIRM
                             ? 255 : touch_shutdown_progress(&s->gesture));
                     screens_touch_feedback(s->gesture.down && !s->gesture.blocked && !b->muted,
-                        x, 0);
+                        x, touch_hold_progress(&s->gesture, stamp));
                     if (!b->muted) {
                         action(b, a);
                         while (steps != 0) {
@@ -375,10 +391,8 @@ static void key_enc_evdev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
             action(b, power_gesture_tick(&s->power, tick));
             if (s->touch) {
                 touch_gesture_t *g = &s->gesture;
-                if (g->down && !g->blocked) {
-                    unsigned progress = g->moved ? 0 : LV_MIN(tick - g->started, TOUCH_HOLD_MS) * 100 / TOUCH_HOLD_MS;
-                    screens_touch_feedback(true, g->last, progress);
-                }
+                if (g->down && !g->blocked)
+                    screens_touch_feedback(true, g->last, touch_hold_progress(g, tick));
                 action(b, touch_gesture_tick(g, tick));
             }
         }
@@ -386,6 +400,12 @@ static void key_enc_evdev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     if (!b->pressed && b->pulse_count && !b->muted && !b->shutdown) {
         uint32_t key = b->pulses[0];
         memmove(b->pulses, b->pulses + 1, (size_t)--b->pulse_count * sizeof(*b->pulses));
+        if (key == PULSE_EXTRA_HOLD) {
+            screens_extra_hold();
+            sync_mode(b);
+            data->continue_reading = b->pulse_count > 0;
+            return;
+        }
         if (deliver(ctx, data, key, true, -1, true)) {
             /* 同一滑动可产生多步；菜单已消费方向键时，在本轮读取剩余方向，
              * 避免每步额外等待一个输入周期。控件接手的按压仍需正常释放。 */
@@ -405,6 +425,7 @@ lv_indev_t *key_enc_evdev_init(key_enc_evdev_t *ctx)
     input_backend_t *b = calloc(1, sizeof(*b));
     if (!b) return NULL;
     ctx->backend = b;
+    b->screen = screens_current();
     for (int i = 0; i < KEY_ENC_EVDEV_MAX_FDS; ++i) b->sources[i].fd = -1;
     const char *direction = getenv("EPASS_TOUCH_INVERT");
     b->invert = direction && !strcmp(direction, "1");

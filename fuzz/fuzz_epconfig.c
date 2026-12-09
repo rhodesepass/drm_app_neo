@@ -43,13 +43,6 @@ int overlay_opinfo_build_image_elements(olopinfo_params_t *params)
 	return 0;
 }
 
-int prts_operators_reserve(prts_t *prts, int need)
-{
-	(void)prts;
-	(void)need;
-	return 0;	/* try_load 路径不触发扩容; scan_assets 才用, 桩返回成功 */
-}
-
 void log_log(int level, const char *file, int line, const char *fmt, ...)
 {
 	(void)level; (void)file; (void)line; (void)fmt;

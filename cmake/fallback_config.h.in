@@ -1,0 +1,1 @@
+static const char epass_fallback_config[] = { @EPASS_FALLBACK_BYTES@ 0 };

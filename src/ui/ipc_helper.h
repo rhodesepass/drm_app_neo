@@ -11,6 +11,7 @@ typedef enum {
     UI_IPC_HELPER_REQ_TYPE_UIX_DISMISS = 4,
     // 重新从磁盘扫描应用列表并重建应用列表屏。
     UI_IPC_HELPER_REQ_TYPE_RELOAD_APPS = 5,
+    UI_IPC_HELPER_REQ_TYPE_REBUILD_OPLIST = 6,
 } ui_ipc_helper_req_type_t;
 
 typedef struct {

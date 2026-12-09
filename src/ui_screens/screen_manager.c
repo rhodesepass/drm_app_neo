@@ -16,6 +16,7 @@
 #include "screens/screen_displayimg.h"
 #include "screens/screen_filemanager.h"
 #include "screens/screen_settings.h"
+#include "screens/screen_clock.h"
 #include "screens/screen_applist.h"
 #include "screens/screen_warning.h"
 #include "screens/screen_confirm.h"
@@ -31,11 +32,15 @@ typedef struct {
     bool (*key)(uint32_t);
     lv_obj_t *obj;
     bool rebuild;
+    bool (*supports_extra_hold)(void);
+    void (*extra_hold)(void);
 } screen_entry_t;
 
 static screen_entry_t pages[SCREEN_COUNT] = {
     [SCREEN_MAINMENU] = {screen_mainmenu_create, NULL, screen_mainmenu_key},
-    [SCREEN_OPLIST] = {screen_oplist_create, screen_oplist_tick, screen_oplist_key},
+    [SCREEN_OPLIST] = {screen_oplist_create, screen_oplist_tick, screen_oplist_key,
+                       .supports_extra_hold = screen_oplist_supports_extra_hold,
+                       .extra_hold = screen_oplist_extra_hold},
     [SCREEN_APPLIST] = {screen_applist_create, screen_applist_tick, screen_applist_key},
     [SCREEN_FILEMANAGER] = {screen_filemanager_create, screen_filemanager_tick, screen_filemanager_key},
     [SCREEN_SETTINGS] = {screen_settings_create, screen_settings_tick, screen_settings_key},
@@ -48,12 +53,13 @@ static screen_entry_t pages[SCREEN_COUNT] = {
     [SCREEN_USBSELECT] = {screen_usbselect_create},
     [SCREEN_FIDO] = {screen_fido_create, NULL, screen_fido_key},
     [SCREEN_MAINTAIN] = {screen_maintain_create, screen_maintain_tick, screen_maintain_key},
+    [SCREEN_CLOCK] = {screen_clock_create, screen_clock_tick, screen_clock_key},
 };
 static _Atomic(screen_id_t) current = SCREEN_SPINNER;
 static lv_group_t *group;
 static bool owned, touch_down, palette_pending;
 static int active_theme;
-static lv_obj_t *touch_layer, *rail, *fill, *point;
+static lv_obj_t *touch_layer, *rail, *fill, *extra_fill, *point;
 static int touch_opacity;
 static lv_timer_t *motion;
 static int opacity, plane_x, from_alpha, from_x;
@@ -151,6 +157,15 @@ static void draw_page(screen_id_t id, int entrance)
     reveal(entrance);
 }
 
+static void touch_colors(void)
+{
+    lv_color_t ink = ui_color(ui_theme_is_dark() ? UI_C_INFO : UI_C_SURFACE);
+    lv_obj_set_style_bg_color(rail, ink, 0);
+    lv_obj_set_style_bg_color(point, ink, 0);
+    lv_obj_set_style_bg_color(fill, ink, 0);
+    lv_obj_set_style_bg_color(extra_fill, ui_color(UI_C_ACCENT), 0);
+}
+
 static bool apply_theme(int requested)
 {
     if (requested != active_theme) {
@@ -158,12 +173,7 @@ static bool apply_theme(int requested)
         active_theme = requested;
         for (int i = 0; i < SCREEN_COUNT; ++i)
             pages[i].rebuild = pages[i].obj != NULL;
-        if (touch_down) {
-            lv_color_t color = ui_color(ui_theme_is_dark() ? UI_C_INFO : UI_C_SURFACE);
-            lv_obj_set_style_bg_color(rail, color, 0);
-            lv_obj_set_style_bg_color(point, color, 0);
-            lv_obj_set_style_bg_color(fill, color, 0);
-        }
+        if (touch_down) touch_colors();
         palette_pending = owned;
     }
     if (palette_pending && owned && !ui_plane_palette()) return false;
@@ -195,8 +205,14 @@ void screens_init(void)
     lv_obj_set_size(touch_layer, S(9), S(UI_TOUCH_HEIGHT));
     lv_obj_add_flag(touch_layer, LV_OBJ_FLAG_HIDDEN);
     rail = indicator(5, 64);
+    lv_obj_set_pos(rail, S(2), 0);
+    lv_obj_set_height(rail, S(UI_TOUCH_HEIGHT));
     fill = indicator(5, 235);
+    lv_obj_set_align(fill, LV_ALIGN_BOTTOM_MID);
+    extra_fill = indicator(5, LV_OPA_COVER);
+    lv_obj_set_align(extra_fill, LV_ALIGN_BOTTOM_MID);
     point = indicator(9, 255);
+    lv_obj_set_height(point, S(16));
 }
 
 static void touch_fade_step(void *obj, int32_t opacity_value)
@@ -226,11 +242,8 @@ void screens_touch_feedback(bool down, int position_raw, unsigned progress)
     if (!rail || current == SCREEN_SPINNER || (!down && !touch_down)) return;
     bool changed = down != touch_down;
     touch_down = down;
-    lv_obj_t *objects[] = {rail, fill, point};
     if (changed) {
-        lv_color_t ink = ui_color(ui_theme_is_dark() ? UI_C_INFO : UI_C_SURFACE);
-        for (unsigned i = 0; i < 3; ++i)
-            lv_obj_set_style_bg_color(objects[i], ink, 0);
+        if (down) touch_colors();
         lv_obj_remove_flag(touch_layer, LV_OBJ_FLAG_HIDDEN);
         lv_anim_delete(touch_layer, touch_fade_step);
         lv_anim_t fade;
@@ -243,13 +256,11 @@ void screens_touch_feedback(bool down, int position_raw, unsigned progress)
         lv_anim_start(&fade);
     }
     if (down) {
-        int height = LV_MIN(progress, 100u) * S(UI_TOUCH_HEIGHT) / 100;
-        lv_obj_set_pos(rail, S(2), 0);
-        lv_obj_set_height(rail, S(UI_TOUCH_HEIGHT));
-        lv_obj_set_pos(fill, S(2), S(UI_TOUCH_HEIGHT) - height);
-        lv_obj_set_height(fill, height);
-        lv_obj_set_pos(point, 0, position_raw * S(UI_TOUCH_HEIGHT - 16) / 1023);
-        lv_obj_set_height(point, S(16));
+        unsigned first = LV_MIN(progress, 100u);
+        unsigned second = LV_MIN(progress - first, 100u);
+        lv_obj_set_height(fill, first * S(UI_TOUCH_HEIGHT) / 100);
+        lv_obj_set_height(extra_fill, second * S(UI_TOUCH_HEIGHT) / 100);
+        lv_obj_set_y(point, position_raw * S(UI_TOUCH_HEIGHT - 16) / 1023);
     }
 }
 
@@ -325,6 +336,18 @@ void screens_power_long(void)
 {
     if (ui_plane_fade_active() || screen_confirm_is_shutdown() || screen_maintain_busy()) return;
     ui_hook_shutdown_request();
+}
+
+bool screens_supports_extra_hold(void)
+{
+    const screen_entry_t *page = &pages[current];
+    return page->extra_hold && !ui_plane_fade_active() && !screen_confirm_is_shutdown() &&
+           (!page->supports_extra_hold || page->supports_extra_hold());
+}
+
+void screens_extra_hold(void)
+{
+    if (screens_supports_extra_hold()) pages[current].extra_hold();
 }
 
 bool screens_handle_key(uint32_t key)

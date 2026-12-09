@@ -9,7 +9,8 @@
 static unsigned acquisitions, releases, positions;
 static bool owns_plane, hidden_latched, fail_hide_once, fail_acquire_once, fail_palette_once;
 static bool fail_release_once;
-static uint32_t now, rail_pixel, loading_ink;
+static uint32_t now, rail_pixel, rail_bottom_pixel, beside_rail_pixel, loading_ink;
+static unsigned extra_holds;
 static int requested_theme, theme, plane_alpha, entrance_x;
 static unsigned loaded_frames, hidden_chunks, hidden_steps, partial_steps, palettes;
 static int rows_flushed;
@@ -112,8 +113,11 @@ static lv_obj_t *test_screen(void)
     bool screen_##name##_key(uint32_t key) { return false; } \
     void screen_##name##_tick(void) {}
 LIST(oplist)
+bool screen_oplist_supports_extra_hold(void) { return true; }
+void screen_oplist_extra_hold(void) { ++extra_holds; }
 LIST(applist)
 LIST(settings)
+LIST(clock)
 LIST(sysinfo)
 LIST(displayimg)
 LIST(filemanager)
@@ -139,9 +143,20 @@ void ui_theme_apply(int id)
     theme = id;
 }
 bool ui_theme_is_dark(void) { return !theme; }
-lv_color_t ui_color(ui_color_role_t role) { return lv_color_hex(0x319bff); }
+lv_color_t ui_color(ui_color_role_t role)
+{
+    if (role == UI_C_ACCENT) return lv_color_hex(0xffa11f);
+    return lv_color_hex(0x319bff);
+}
 
 static uint32_t ticks(void) { return now; }
+
+static void sample_pixel(const lv_area_t *area, const uint8_t *pixels, unsigned stride,
+                         int x, int y, uint32_t *sample)
+{
+    if (area->x1 <= x && x <= area->x2 && area->y1 <= y && y <= area->y2)
+        *sample = ((const uint32_t *)(pixels + (y - area->y1) * stride))[x - area->x1];
+}
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
 {
@@ -159,11 +174,10 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
             ++loaded_frames;
         }
     }
-    const int x = 353, y = UI_TOUCH_TOP + 10;
-    if (area->x1 <= x && x <= area->x2 && area->y1 <= y && y <= area->y2) {
-        unsigned stride = lv_display_get_buf_active(display)->header.stride;
-        rail_pixel = ((uint32_t *)(pixels + (y - area->y1) * stride))[x - area->x1];
-    }
+    unsigned stride = lv_display_get_buf_active(display)->header.stride;
+    sample_pixel(area, pixels, stride, 353, UI_TOUCH_TOP + 10, &rail_pixel);
+    sample_pixel(area, pixels, stride, 353, UI_TOUCH_TOP + UI_TOUCH_HEIGHT - 11, &rail_bottom_pixel);
+    sample_pixel(area, pixels, stride, 327, UI_TOUCH_TOP + 119, &beside_rail_pixel);
     lv_display_flush_ready(display);
 }
 
@@ -252,6 +266,41 @@ static void page_transitions(void)
     assert(!owns_plane && screens_current() == SCREEN_SPINNER && releases == released + 1);
 }
 
+static void hold_progress(unsigned progress)
+{
+    screens_touch_feedback(true, 511, progress);
+    advance(120);
+    assert(!beside_rail_pixel);
+}
+
+static void hold_laps(void)
+{
+    screens_extra_hold();
+    assert(!extra_holds && !screens_supports_extra_hold());
+    screen_show(SCREEN_OPLIST);
+    advance(220);
+    assert(screens_supports_extra_hold());
+    hold_progress(0);
+    uint32_t track = rail_pixel;
+    assert((track >> 24) > 0 && (track >> 24) < 128 && rail_bottom_pixel == track);
+    hold_progress(50);
+    uint32_t first_fill = rail_bottom_pixel;
+    assert(rail_pixel == track && (first_fill >> 24) > (track >> 24));
+    assert((first_fill & 0xff) > 230 && ((first_fill >> 16) & 0xff) < 70);
+    hold_progress(100);
+    assert(rail_pixel == first_fill && rail_bottom_pixel == first_fill);
+    hold_progress(150);
+    uint32_t second_fill = rail_bottom_pixel;
+    assert(rail_pixel == first_fill && (second_fill & 0xff) < 70 && ((second_fill >> 16) & 0xff) > 220);
+    hold_progress(200);
+    assert(rail_pixel == second_fill && rail_bottom_pixel == second_fill);
+    screens_extra_hold();
+    assert(extra_holds == 1);
+    screens_touch_feedback(false, 511, 0);
+    advance(120);
+    assert(!rail_pixel && !rail_bottom_pixel && !beside_rail_pixel);
+}
+
 int main(void)
 {
     static uint32_t stripe[UI_BASE_WIDTH * 16];
@@ -302,7 +351,8 @@ int main(void)
     advance(220);
     assert(owns_plane && acquisitions == 2 && !rail_pixel);
     page_transitions();
-    printf("PASS: %u 次切页首帧、%u 个分块全部在隐藏确认后写入，触摸交接、快速反转和失败重试通过\n",
+    hold_laps();
+    printf("PASS: %u 次切页首帧、%u 个分块全部在隐藏确认后写入，触摸纵条两段填充、快速反转和失败重试通过\n",
            loaded_frames, hidden_chunks);
     return 0;
 }

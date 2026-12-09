@@ -42,6 +42,7 @@ static void apps_bg_app_check_timer_cb(void *userdata, bool is_last) {
 
 int apps_init(apps_t *apps, prts_t *prts) {
     log_info("==> Apps Initializing...");
+    apps_extmap_init(&apps->extmap);
     apps->app_count = 0;
     apps->prts = prts;
     pthread_mutex_init(&apps->scan_lock, NULL);
@@ -54,6 +55,7 @@ int apps_init(apps_t *apps, prts_t *prts) {
     // SD 热插拔:无条件两边都扫,目录打不开时 apps_cfg_scan 返回 0 是安全空操作。
     int errcnt = apps_cfg_scan(apps, APPS_DIR, APP_SOURCE_NAND);
     errcnt += apps_cfg_scan(apps, APPS_DIR_SD, APP_SOURCE_SD);
+    apps_sort_extension_only_last(apps);
 
     if (errcnt != 0) {
         log_warn("failed to load apps, error count: %d", errcnt);
@@ -105,6 +107,7 @@ int apps_reload(apps_t *apps) {
     // 目录打不开(SD 未插/已拔)时 apps_cfg_scan 返回 0,是安全的空操作。
     int errcnt = apps_cfg_scan(apps, APPS_DIR, APP_SOURCE_NAND);
     errcnt += apps_cfg_scan(apps, APPS_DIR_SD, APP_SOURCE_SD);
+    apps_sort_extension_only_last(apps);
 
     for (int i = 0; i < apps->app_count; i++) {
         if (apps->apps[i].type != APP_TYPE_BACKGROUND)
@@ -300,6 +303,21 @@ static int kill_app_background(int pgid) {
     return -1;
 }
 #endif // _WIN32
+
+bool apps_usb_display_available(void)
+{
+#if !defined(EPASS_PC_TARGET) && !defined(_WIN32) && !EPASS_PLATFORM_F1C && SCREEN_WIDTH == 720
+    return access("/usr/bin/epass-remote-disp", X_OK) == 0;
+#else
+    return false;
+#endif
+}
+
+int apps_launch_usb_display(void)
+{
+    if (!apps_usb_display_available()) return -1;
+    return launch_app_foreground("epass-remote-disp", "/usr/bin", "--usb");
+}
 
 int apps_try_launch_by_file(apps_t *apps, const char *working_dir,
                             const char *basename) {

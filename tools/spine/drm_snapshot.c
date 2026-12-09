@@ -24,6 +24,16 @@ int main(int argc, char **argv) {
         if (!plane->fb_id) { drmModeFreePlane(plane); continue; }
         drmModeFB2 *fb = drmModeGetFB2(fd,plane->fb_id);
         if (!fb) { perror("getfb2"); failed=1; drmModeFreePlane(plane); continue; }
+        if (!fb->handles[0] || fb->offsets[0] != 0 ||
+            ((fb->flags & DRM_MODE_FB_MODIFIERS) && fb->modifier != DRM_FORMAT_MOD_LINEAR) ||
+            (fb->pixel_format == DRM_FORMAT_NV12 && fb->handles[0] != fb->handles[1])) {
+            fprintf(stderr, "plane %u: framebuffer handle unavailable or unsupported buffer layout\n",
+                    plane->plane_id);
+            drmModeFreeFB2(fb);
+            drmModeFreePlane(plane);
+            failed = 1;
+            break;
+        }
         size_t size = (size_t)fb->pitches[0]*fb->height;
         if (fb->pixel_format == DRM_FORMAT_NV12)
             size = fb->offsets[1]+(size_t)fb->pitches[1]*((fb->height+1)/2);

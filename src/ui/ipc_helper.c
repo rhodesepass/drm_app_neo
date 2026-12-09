@@ -71,11 +71,12 @@ static void ui_ipc_helper_timer_cb(lv_timer_t *timer){
                 ui_displayimg_force_dispimg(req->dispimg_path);
                 break;
             case UI_IPC_HELPER_REQ_TYPE_REFRESH_OPLIST:
-                // 干员素材重载后丢弃缓存屏，下次进入按新数据重建。
-                screens_rebuild(SCREEN_OPLIST);
                 // 同一次素材刷新 (usb_aio_handler 拔盘后触发) 也可能带来新的
                 // 扩列图文件，联动重扫 /dispimg；扩列图屏自身按 tick diff 刷新，无需 rebuild。
                 ui_displayimg_rescan();
+                // fall through
+            case UI_IPC_HELPER_REQ_TYPE_REBUILD_OPLIST:
+                screens_rebuild(SCREEN_OPLIST);
                 break;
             case UI_IPC_HELPER_REQ_TYPE_RELOAD_APPS:
                 // 在 LVGL 线程内重扫应用列表(该列表由本线程读取,避免与 IPC 线程竞争),

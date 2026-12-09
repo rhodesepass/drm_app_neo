@@ -68,6 +68,37 @@ lv_obj_t *hf_label_unclipped(lv_obj_t *parent, int x, int y, int w, int px, cons
     return label;
 }
 
+static void draw_label_outline(lv_event_t *event)
+{
+    lv_obj_t *label = lv_event_get_target_obj(event);
+    const char *text = lv_label_get_text(label);
+    if (!*text) return;
+
+    lv_layer_t *layer = lv_event_get_layer(event);
+    lv_draw_label_dsc_t stroke;
+    lv_draw_label_dsc_init(&stroke);
+    stroke.base.layer = layer;
+    lv_obj_init_draw_label_dsc(label, LV_PART_MAIN, &stroke);
+    stroke.color = lv_color_black();
+    stroke.text = text;
+
+    lv_area_t content;
+    lv_obj_get_content_coords(label, &content);
+    static const int offsets[][2] = {
+        {-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1},
+    };
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        lv_area_t area = content;
+        lv_area_move(&area, S(offsets[i][0]), S(offsets[i][1]));
+        lv_draw_label(layer, &stroke, &area);
+    }
+}
+
+void hf_label_outline(lv_obj_t *label)
+{
+    lv_obj_add_event_cb(label, draw_label_outline, LV_EVENT_DRAW_MAIN_BEGIN, NULL);
+}
+
 void hf_center_label(lv_obj_t *label, int x, int center_y)
 {
     lv_obj_update_layout(label);

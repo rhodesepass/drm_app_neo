@@ -335,9 +335,39 @@ static void check_spine(const char *path, bool loop)
     spine_c8_close(reference);
 }
 
+static void check_exact_image_palette(void)
+{
+    char source[] = "/tmp/epass-exact-palette-XXXXXX";
+    int fd = mkstemp(source);
+    assert(fd >= 0);
+    close(fd);
+    char indexes[80], colors[80];
+    snprintf(indexes, sizeof(indexes), "%s.q32.c8i", source);
+    snprintf(colors, sizeof(colors), "%s.q32.c8pal", source);
+    uint32_t pixels[36] = {0x07123456}, palette[32];
+    uint32_t original[32];
+    for(unsigned i = 0; i < 32; ++i){
+        uint32_t alpha = i == 31 ? 255 : 8 + 4 * i;
+        original[i] = (alpha << 24) | (i * 255);
+    }
+    memcpy(pixels + 1, original, sizeof(original));
+    pixels[33] = pixels[1];
+    pixels[34] = pixels[32];
+    assert(c8pal_load_or_quantize(source, pixels, 36, 1, 32, palette) == 32);
+    assert(pixels[0] == 0 && pixels[35] == 0);
+    assert(!memcmp(pixels + 1, original, sizeof(original)));
+    assert(!memcmp(palette, original, sizeof(original)));
+    assert(access(indexes, F_OK) == -1 && access(colors, F_OK) == -1);
+    pixels[35] = 0xff001234;
+    assert(c8pal_load_or_quantize(source, pixels, 36, 1, 32, palette) > 0);
+    assert(unlink(indexes) == 0 && unlink(colors) == 0);
+    assert(unlink(source) == 0);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    check_exact_image_palette();
     drm_warpper_t drm = {0};
     layer_animation_t animation;
     prts_timer_t timers = {0};

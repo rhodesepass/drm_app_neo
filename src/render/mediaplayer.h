@@ -24,6 +24,7 @@ typedef struct MultiThreadCtx {
     pthread_rwlock_t rwlock;
     int state;
     int requested_stop;
+    int error_result;
 } MultiThreadCtx;
 
 typedef struct {
@@ -37,6 +38,7 @@ typedef struct {
     MultiThreadCtx       thread;
 
     char                 input_path[256];
+    bool                 prts_owned;
     char                 video_path[256];
     atomic_int           running;
     atomic_uint          capture_nv12_budget;
@@ -62,6 +64,15 @@ typedef enum {
     MP_STATUS_ERROR,
 } mp_status_t;
 
+enum mp_play_result {
+    MP_PLAY_ERROR = -1,
+    MP_PLAY_UNSUPPORTED = -2,
+    MP_PLAY_LIMIT = -3,
+    MP_PLAY_SOURCE_LOST = -4,
+    MP_PLAY_BUSY = -5,
+    MP_PLAY_UNAVAILABLE = -6,
+};
+
 /* initialize mediaplayer context */
 int mediaplayer_init(mediaplayer_t *mediaplayer, drm_warpper_t *drm_warpper);
 
@@ -69,7 +80,7 @@ int mediaplayer_init(mediaplayer_t *mediaplayer, drm_warpper_t *drm_warpper);
 int mediaplayer_destroy(mediaplayer_t *mediaplayer);
 
 /* start looping playback of an mp4 file (non-blocking) */
-int mediaplayer_play_video(mediaplayer_t *mediaplayer, const char *file);
+int mediaplayer_play_video(mediaplayer_t *mediaplayer, const char *file, bool prts_owned);
 
 /* stop current decoding if running */
 int mediaplayer_stop(mediaplayer_t *mediaplayer);
@@ -93,9 +104,8 @@ mp_status_t mediaplayer_get_status(mediaplayer_t *mediaplayer);
    供 prts 区分"素材消失"以挂起等待 reload。新 play 会清除该状态。 */
 bool mediaplayer_source_lost(mediaplayer_t *mediaplayer);
 
-/* 上一次播放是否因解码失败而停止。片源丢失(SOURCE_LOST)会同时置 DECODER_ERROR,
-   这里已排除,故与 mediaplayer_source_lost() 互斥。新 play 会清除该状态。 */
-bool mediaplayer_decode_error(mediaplayer_t *mediaplayer);
+/* 回收异步解码失败的会话；若归 PRTS 所有，同时返回该会话的素材路径。 */
+int mediaplayer_reap_decode_error(mediaplayer_t *mediaplayer, char *prts_path, size_t path_size);
 
 /* 按当前视频尺寸刷新 video 层几何记录(幂等，plane 实际状态由下一个 FLIP 决定)。
    供过渡 middle_cb 在画面被遮盖的时机调用 */

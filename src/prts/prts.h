@@ -9,6 +9,10 @@
 #include <utils/settings.h>
 #include "utils/spsc_queue.h"
 #include "ui_enums.h"
+#if PRTS_INDEXED
+#include "prts/catalog_index.h"
+#include <sys/stat.h>
+#endif
 
 typedef enum {
     DISPLAY_360_640 = 0,
@@ -30,7 +34,8 @@ typedef enum {
 } prts_source_t;
 
 typedef struct {
-    int index;
+    atomic_int index;
+    atomic_int video_error;
     char operator_name[40];
     uuid_t uuid;
     char description[256];
@@ -48,22 +53,6 @@ typedef struct {
 } prts_operator_entry_t;
 
 typedef enum {
-    PRTS_REQUEST_NONE = 0,
-    // 请求切换到指定干员
-    PRTS_REQUEST_SET_OPERATOR,
-    // 请求重新从磁盘加载干员
-    PRTS_REQUEST_RELOAD_ASSETS
-} prts_request_type_t;
-
-
-typedef struct {
-    prts_request_type_t type;
-    int operator_index;
-    // 请求处理结束后 需不需要释放
-    bool on_heap;
-} prts_request_t;
-
-typedef enum {
     PRTS_STATE_IDLE = 0, // 正在播放loop动画。
     PRTS_STATE_TRANSITION_IN, // 入场过渡
     PRTS_STATE_INTRO, //入场视频
@@ -75,23 +64,34 @@ typedef struct {
     overlay_t * overlay;
 
     // prts 当前状态
-    prts_state_t state;
+    _Atomic(prts_state_t) state;
+    bool has_switched;
 
-    // 动态分配的干员列表（按需 realloc 扩容，上限 PRTS_OPERATORS_MAX）
-    prts_operator_entry_t* operators;
+    // 动画与视频回调可跨目录增长及排序持有条目。
+    prts_operator_entry_t *operators[PRTS_OPERATORS_MAX];
     pthread_mutex_t catalog_lock;
-    int operator_capacity;
-    int operator_count;
+    pthread_mutex_t tick_lock;
+    pthread_cond_t tick_wake;
+    uint64_t stage_deadline_us;
+    atomic_int operator_count;
     atomic_int operator_index;
 
     FILE* parse_log_f;
+#if PRTS_INDEXED
+    prts_index_watch_t index_watch;
+    struct stat playing_file;
+    char playing_path[sizeof(((prts_video_t *)0)->path)];
+#endif
     atomic_bool startup_no_assets_warning_pending;
+    bool using_fallback;
 
     // 上次发生干员切换的时机
     uint64_t last_switch_time;
-    prts_timer_handle_t timer_handle;
-
-    spsc_bq_t req_queue;
+    pthread_t tick_thread;
+    bool tick_started;
+    bool tick_stopping;
+    atomic_int requested_index;
+    atomic_bool reload_requested;
     atomic_int is_auto_switch_blocked;
 
     // 片源丢失(SD 拔出致 mediaplayer 停播)后挂起:停自动/请求切换,
@@ -102,19 +102,14 @@ typedef struct {
     // 调用方准备好再重扫时清掉。
     atomic_int reload_suppressed;
 
-    // 解码失败告警去重:DECODER_ERROR 位会一直留到下一次 play,不去重则每个
-    // tick 弹一次。切干员时清零,让下一个坏素材还能弹。
-    atomic_int decode_error_warned;
 } prts_t;
 
 void prts_init(prts_t* prts,overlay_t* overlay);
+int prts_ui_ready(prts_t *prts);
+void prts_stop(prts_t *prts);
 void prts_destroy(prts_t* prts);
 
-// 保证 operators 数组至少能容纳 need 个 entry（倍增 realloc，上限 PRTS_OPERATORS_MAX）。
-// 成功返回 0。注意 realloc 可能搬家：不要跨调用持有 entry 指针。
-int prts_operators_reserve(prts_t* prts, int need);
-
-void prts_request_set_operator(prts_t* prts,int operator_index);
+bool prts_request_set_operator(prts_t* prts,int operator_index);
 void prts_request_reload_assets(prts_t* prts);
 /* 停掉当前解码并挂起切换。卸盘前调用，避免再打开数据盘上的片。
  * 期间到来的 prts_request_reload_assets 会被丢掉（分区重扫的 hotplug）。

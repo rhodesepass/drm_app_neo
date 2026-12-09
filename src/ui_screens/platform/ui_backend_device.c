@@ -20,6 +20,9 @@
 #include "utils/bmc.h"
 #include "system/boot_info.h"
 #include "system/boot_source.h"
+#if !EPASS_PLATFORM_F1C && defined(__riscv)
+#include <epass_chip.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,6 +181,67 @@ void ui_backend_brightness_apply(int32_t v)
 }
 
 int  ui_backend_sw_mode_get(void)     { return (int)g_settings.switch_mode; }
+#if !EPASS_PLATFORM_F1C
+/* bootinfo is a snapshot taken at power-on; the BMC write takes effect later. */
+static int last_boot_mode = -1;
+
+int ui_backend_boot_mode_active(void)
+{
+#ifdef EPASS_PC_TARGET
+    return 1;
+#else
+    FILE *file = fopen("/proc/device-tree/chosen/srgn,bootinfo", "r");
+    if (!file) return -1;
+    int mode = 1;
+    char line[769];
+    while (fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strncmp(line, "verbose=", 8) && line[8] >= '0' && line[8] <= '2' && !line[9])
+            mode = line[8] - '0';
+    }
+    if (ferror(file)) mode = -1;
+    fclose(file);
+    return mode;
+#endif
+}
+
+int ui_backend_boot_mode_last_saved(void)
+{
+#ifndef EPASS_PC_TARGET
+    if (last_boot_mode < 0) {
+        FILE *file = fopen("/run/epass-menu-boot-mode", "r");
+        if (file) {
+            int c = fgetc(file);
+            if (c >= '0' && c <= '2' && fgetc(file) == EOF && !ferror(file))
+                last_boot_mode = c - '0';
+            fclose(file);
+        }
+    }
+#endif
+    return last_boot_mode;
+}
+
+bool ui_backend_boot_mode_save(int mode)
+{
+    if (mode < 0 || mode > 2) return false;
+#ifndef EPASS_PC_TARGET
+    FILE *control = fopen(EPASS_BMC_SYSFS "/bmc_control", "w");
+    if (!control) return false;
+    bool sent = fprintf(control, "bootinfo-set verbose=%d", mode) > 0;
+    if (fclose(control) || !sent) return false;
+
+    /* The menu can restart when a standalone app exits. Keep its receipt for this boot. */
+    FILE *receipt = fopen("/run/epass-menu-boot-mode", "w");
+    if (receipt) {
+        bool written = fputc('0' + mode, receipt) != EOF;
+        if (fclose(receipt) || !written) unlink("/run/epass-menu-boot-mode");
+    }
+#endif
+    last_boot_mode = mode;
+    return true;
+}
+#endif
+
 void ui_backend_sw_mode_set(int v)
 {
     settings_lock(&g_settings);
@@ -457,6 +521,9 @@ void ui_backend_device_read(ui_device_info_t *info)
     safe_strcpy(info->value[UI_DEVICE_BUILD], size, COMPILE_TIME);
     read_memory(info->value[UI_DEVICE_MEMORY], size);
     read_os(info->value[UI_DEVICE_OS], size);
+#if !EPASS_PLATFORM_F1C && defined(__riscv)
+    epass_read_chip(info->value[UI_DEVICE_CHIP], size);
+#endif
     {
         boot_info_t boot;
         boot_info_load(&boot);
@@ -491,7 +558,7 @@ bool ui_backend_oplist_get(int idx, ui_op_entry_t *out)
         pthread_mutex_unlock(&s_prts->catalog_lock);
         return false;
     }
-    prts_operator_entry_t *op = &s_prts->operators[idx];
+    prts_operator_entry_t *op = s_prts->operators[idx];
     snprintf(out->name, sizeof(out->name), "%s", op->operator_name);
     snprintf(out->desc, sizeof(out->desc), "%s", op->description);
     snprintf(out->logo_path, sizeof(out->logo_path), "%s", op->icon_path);
@@ -508,7 +575,7 @@ int ui_backend_oplist_current(void)
     int index = s_prts->operator_index;
     int playing = -1;
     if (index >= 0 && index < s_prts->operator_count) {
-        const prts_operator_entry_t *op = &s_prts->operators[index];
+        const prts_operator_entry_t *op = s_prts->operators[index];
         pthread_rwlock_rdlock(&g_mediaplayer.thread.rwlock);
         if (mediaplayer_get_status(&g_mediaplayer) == MP_STATUS_PLAYING &&
             (!strcmp(g_mediaplayer.input_path, op->loop_video.path) ||
@@ -559,6 +626,7 @@ bool ui_backend_applist_get(int idx, ui_app_entry_t *out)
     out->kind      = a->type == APP_TYPE_BACKGROUND ? "后台应用" :
                      a->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY ? "文件查看器" : "前台应用";
     out->state = a->type == APP_TYPE_BACKGROUND && a->pid > 0 ? UI_APP_BG : UI_APP_STOPPED;
+    out->extension_only = (a->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY);
     return true;
 }
 bool ui_backend_applist_select(int idx)

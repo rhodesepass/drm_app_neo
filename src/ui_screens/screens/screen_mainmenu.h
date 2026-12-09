@@ -1,6 +1,6 @@
 #pragma once
 //
-// 主菜单屏 (自包含：view + 自身事件回调 + tick 都在 .c 里)。
+// 主菜单屏。
 //
 #include <lvgl/lvgl.h>
 

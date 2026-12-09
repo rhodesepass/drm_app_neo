@@ -26,33 +26,20 @@ int load_img_assets(char *image_path, uint32_t** addr,int* w,int* h){
         return 0;
     }
 
-    uint8_t* pixdata = stbi_load(image_path, w, h, &c, 4);
-    if(!pixdata){
+    uint32_t* pixels = (uint32_t*)stbi_load(image_path, w, h, &c, 4);
+    if(!pixels){
         log_error("failed to load image: %s", image_path);
         *w = 0;
         *h = 0;
         *addr = NULL;
         return -1;
     }
-    *addr = malloc((*w) * (*h) * 4);
-    if(!*addr){
-        log_error("failed to malloc memory: %s", image_path);
-        stbi_image_free(pixdata);
-        pixdata = NULL;
-        *w = 0;
-        *h = 0;
-        *addr = NULL;
-        return -1;
+    // stb 使用系统 malloc；原地换通道可省去一整张过渡图的临时 RGBA 内存。
+    for(size_t i = 0; i < (size_t)*w * *h; ++i){
+        uint32_t color = pixels[i];
+        pixels[i] = (color & 0xff00ff00u) | ((color & 0xffu) << 16) | ((color >> 16) & 0xffu);
     }
-    for(int y = 0; y < (*h); y++){
-        for(int x = 0; x < (*w); x++){
-            uint32_t bgra_pixel = *((uint32_t *)(pixdata) + x + y * (*w));
-            uint32_t rgb_pixel = (bgra_pixel & 0x000000FF) << 16 | (bgra_pixel & 0x0000FF00) | (bgra_pixel & 0x00FF0000) >> 16 | (bgra_pixel & 0xFF000000);
-            *((uint32_t *)(*addr) + x + y * (*w)) = rgb_pixel;
-        }
-    }
-    stbi_image_free(pixdata);
-    pixdata = NULL;
+    *addr = pixels;
     return 0;
 }
 

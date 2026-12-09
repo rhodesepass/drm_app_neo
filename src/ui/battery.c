@@ -1,5 +1,8 @@
 // UI 电池电量指示。数据来自 power_supply class 的 capacity/status，
 // 两个板型底下路线不同但接口一致，见 buildroot/board/rhodesisland/epass/BATTERY.md。
+#include "ui/battery.h"
+#include "ui_screens/handoff.h"
+#include "ui_screens/screens/screen_clock.h"
 #include "ui_screens/ui_services.h"
 #include "app_leave.h"
 #include "ui/font_registry.h"
@@ -23,6 +26,8 @@
 
 static lv_timer_t * g_battery_timer = NULL;
 static lv_obj_t * g_battery_obj = NULL;
+static lv_timer_t *g_clock_timer;
+static lv_obj_t *g_clock_obj;
 static int g_low_bat_count = 0;
 
 // 读 capacity/status 会触发一次 ADC 转换，阻塞 0.13~0.26s，不能放 LVGL 线程里同步读：
@@ -122,6 +127,27 @@ static void * battery_sample_thread(void * arg){
     return NULL;
 }
 
+static void position_clock(void)
+{
+    int x = S(UI_BATTERY_PADDING);
+    if (*lv_label_get_text(g_battery_obj)) {
+        lv_obj_update_layout(g_battery_obj);
+        x = lv_obj_get_x(g_battery_obj) + lv_obj_get_width(g_battery_obj) + S(6);
+    }
+    lv_obj_set_x(g_clock_obj, x);
+}
+
+static void ui_clock_timer_cb(lv_timer_t *timer)
+{
+    char text[6];
+    screen_clock_text(text);
+    if (!strcmp(lv_label_get_text(g_clock_obj), text)) return;
+
+    lv_label_set_text(g_clock_obj, text);
+    hf_center_label(g_clock_obj, UI_BATTERY_PADDING, UI_BATTERY_PADDING + UI_BATTERY_SIZE / 2);
+    position_clock();
+}
+
 // 由LVGL timer回调触发。
 // 别忘记：LVGL不是线程安全的。UI的读写只能由LVGL线程完成。
 static void ui_battery_timer_cb(lv_timer_t * timer){
@@ -129,6 +155,7 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
     if (sample < 0) {
         g_low_bat_count = 0;
         lv_label_set_text(g_battery_obj, "");
+        position_clock();
         return;
     }
     int capacity = sample & 0xff;
@@ -155,6 +182,7 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
         lv_label_set_text_fmt(g_battery_obj, "%s%s", UI_BATTERY_CHARGING_CHAR, bat_char);
     else
         lv_label_set_text(g_battery_obj, bat_char);
+    position_clock();
 
     if (!charging && capacity <= UI_BATTERY_EMPTY_PERCENT) {
         g_low_bat_count++;
@@ -184,12 +212,9 @@ int ui_battery_init(void){
         return -1;
     }
 
-    g_battery_timer = lv_timer_create(ui_battery_timer_cb, UI_BATTERY_TIMER_TICK_PERIOD / 1000, NULL);
-    if (!g_battery_timer) return -1;
-    log_info("==> UI Battery Initialized!");
-
-    g_battery_obj = lv_label_create(lv_layer_top());
-    if (!g_battery_obj) return -1;
+    lv_obj_t *layer = lv_layer_top();
+    g_battery_obj = lv_label_create(layer);
+    if (!g_battery_obj) goto fail;
     lv_obj_align(g_battery_obj, LV_ALIGN_TOP_LEFT,
                  S(UI_BATTERY_PADDING), S(UI_BATTERY_PADDING));
     lv_obj_set_style_text_letter_space(g_battery_obj, S(3), 0);
@@ -197,10 +222,35 @@ int ui_battery_init(void){
     lv_obj_set_style_text_color(g_battery_obj, lv_color_hex(0xffffffff), LV_PART_MAIN);
     lv_label_set_text(g_battery_obj, "");
     lv_obj_set_style_text_align(g_battery_obj, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
+#if !EPASS_PLATFORM_F1C
+    hf_label_outline(g_battery_obj);
+#endif
+
+    g_clock_obj = hf_label_unclipped(layer, UI_BATTERY_PADDING, UI_BATTERY_PADDING, 72, UI_FONT_TITLE, "");
+    lv_obj_set_style_text_color(g_clock_obj, lv_color_white(), 0);
+    hf_label_outline(g_clock_obj);
+    ui_clock_timer_cb(NULL);
+
+    g_battery_timer = lv_timer_create(ui_battery_timer_cb, UI_BATTERY_TIMER_TICK_PERIOD / 1000, NULL);
+    g_clock_timer = lv_timer_create(ui_clock_timer_cb, 500, NULL);
+    if (!g_battery_timer || !g_clock_timer) goto fail;
+    log_info("==> UI Battery Initialized!");
     return 0;
+
+fail:
+    ui_battery_destroy();
+    return -1;
 }
-void ui_battery_destroy(){
-    lv_timer_delete(g_battery_timer);
+
+void ui_battery_destroy(void){
+    if (g_clock_timer) lv_timer_delete(g_clock_timer);
+    if (g_battery_timer) lv_timer_delete(g_battery_timer);
+    if (g_clock_obj) lv_obj_delete(g_clock_obj);
+    if (g_battery_obj) lv_obj_delete(g_battery_obj);
+    g_clock_timer = NULL;
+    g_battery_timer = NULL;
+    g_clock_obj = NULL;
+    g_battery_obj = NULL;
     if (atomic_load(&g_sample_run)) {
         atomic_store(&g_sample_run, 0);
         pthread_join(g_sample_thread, NULL);

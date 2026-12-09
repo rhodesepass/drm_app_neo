@@ -4,6 +4,7 @@
 lv_obj_t *hf_panel(lv_obj_t *parent, int x, int y, int w, int h, lv_opa_t opacity);
 lv_obj_t *hf_label(lv_obj_t *parent, int x, int y, int w, int px, const char *text);
 lv_obj_t *hf_label_unclipped(lv_obj_t *parent, int x, int y, int w, int px, const char *text);
+void hf_label_outline(lv_obj_t *label);
 void hf_center_label(lv_obj_t *label, int x, int center_y);
 lv_obj_t *hf_row(lv_obj_t *parent, int x, int y, int w, int h);
 void hf_row_selected(lv_obj_t *row, bool selected);

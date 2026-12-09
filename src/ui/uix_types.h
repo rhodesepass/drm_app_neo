@@ -28,6 +28,7 @@ typedef enum {
 #define UIX_USB_MODE_MASK      0xFu
 #define UIX_USB_CURRENT_SHIFT  8
 #define UIX_USB_SELECT_MANUAL  (1u << 16)
+#define UIX_USB_SELECT_CONNECTED (1u << 17)
 
 // 外部确认（是/否弹窗）- 请求数据。
 typedef struct {

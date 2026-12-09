@@ -498,20 +498,50 @@ static void cache_store(const char* img_path, const uint32_t* pal, int n,
         remove(path);
 }
 
+static int exact_palette(uint32_t* px, size_t total, int quota, uint32_t* pal)
+{
+    // 配额最多 254 色，512 格的开放寻址表始终留有空槽；透明色不占配额。
+    uint32_t seen[512] = {0};
+    int count = 0;
+    bool clear_transparent = false;
+    for(size_t i = 0; i < total; ++i){
+        uint32_t color = px[i];
+        if((color >> 24) < 8){
+            if(color != 0) clear_transparent = true;
+            continue;
+        }
+        unsigned slot = (color * UINT32_C(2654435761)) >> 23;
+        while(seen[slot] != 0 && seen[slot] != color)
+            slot = (slot + 1) & 511u;
+        if(seen[slot] == color) continue;
+        if(count == quota) return -1;
+        seen[slot] = color;
+        pal[count++] = color;
+    }
+    if(count && clear_transparent){
+        for(size_t i = 0; i < total; ++i)
+            if((px[i] >> 24) < 8) px[i] = 0;
+    }
+    return count;
+}
+
 int c8pal_load_or_quantize(const char* img_path, uint32_t* px, int w, int h,
                            int max_n, uint32_t* out_pal)
 {
     if(!px || w <= 0 || h <= 0 || max_n < 2 || max_n > 254) return -1;
 
+    int n = exact_palette(px, (size_t)w * h, max_n, out_pal);
+    if(n >= 0) return n;
+
     if(img_path){
-        int n = cache_load(img_path, px, w, h, max_n, out_pal);
+        n = cache_load(img_path, px, w, h, max_n, out_pal);
         if(n >= 0){
             log_info("c8pal: cache hit %s (%d colors)", img_path, n);
             return n;
         }
     }
 
-    int n = quantize_palette(px, w, h, max_n, out_pal);
+    n = quantize_palette(px, w, h, max_n, out_pal);
     if(n < 0) return -1;
     if(n == 0) return 0; // 全透明图:无需调色板项
 

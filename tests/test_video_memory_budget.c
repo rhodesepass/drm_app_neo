@@ -39,6 +39,9 @@ static void test_capture(void)
 
     expect_capture(384, 640, 7, 16 * MIB, 9, 8, 9, 8, 32);
     expect_capture(720, 1280, 7, 16 * MIB, 8, 8, 8, 2, 11);
+    // 转场图驻留时，720p H.264 ref4/B2 仍保留 8 个基础槽；较深的参考集可占用储备。
+    expect_capture(720, 1280, 8, 16 * MIB, 8, 8, 8, 2, 11);
+    expect_capture(720, 1280, 10, 16 * MIB, 8, 8, 10, 0, 11);
     expect_capture(720, 1280, 11, 16 * MIB, 11, 8, 11, 0, 11);
     expect_rejected(720, 1280, 12, 16 * MIB);
 

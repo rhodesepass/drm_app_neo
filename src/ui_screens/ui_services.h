@@ -28,9 +28,15 @@ typedef enum {
     UI_WARNING_APP_LOAD_ERROR = 8,
     UI_WARNING_APP_ALREADY_RUNNING = 9,
     UI_WARNING_VIDEO_DECODE_ERROR = 10,
+    UI_WARNING_VIDEO_UNSUPPORTED,
+    UI_WARNING_VIDEO_RESOURCE_LIMIT,
+    UI_WARNING_VIDEO_SOURCE_LOST,
+    UI_WARNING_VIDEO_PLAYBACK_UNAVAILABLE,
 } warning_type_t;
 
 void ui_warning(warning_type_t type);
+void ui_warning_playback(int play_result);
+void ui_warning_operator_skipped(const char *name, int play_result);
 void ui_warning_custom(char *title, char *desc, char *icon, uint32_t color);
 
 // ---- 二次确认 ----

@@ -30,7 +30,11 @@ void    ui_backend_brightness_apply(int32_t value);
 typedef enum {
     UI_DEVICE_BMC, UI_DEVICE_POWER, UI_DEVICE_CHARGE, UI_DEVICE_VOLTAGE,
     UI_DEVICE_VERSION, UI_DEVICE_CRC, UI_DEVICE_BUILD, UI_DEVICE_MEMORY,
-    UI_DEVICE_OS, UI_DEVICE_MODEL, UI_DEVICE_BOOT, UI_DEVICE_FIELD_COUNT
+    UI_DEVICE_OS, UI_DEVICE_MODEL,
+#if !EPASS_PLATFORM_F1C
+    UI_DEVICE_CHIP,
+#endif
+    UI_DEVICE_BOOT, UI_DEVICE_FIELD_COUNT
 } ui_device_field_t;
 typedef struct {
     char storage[2][64];
@@ -49,6 +53,11 @@ bool        ui_backend_dispimg_is_gif(void);       // 当前图是否 GIF
 // ---- 设置 (下拉为选中索引) ----
 int  ui_backend_sw_mode_get(void);      void ui_backend_sw_mode_set(int v);
 int  ui_backend_sw_interval_get(void);  void ui_backend_sw_interval_set(int v);
+#if !EPASS_PLATFORM_F1C
+int  ui_backend_boot_mode_active(void);
+int  ui_backend_boot_mode_last_saved(void);
+bool ui_backend_boot_mode_save(int mode);
+#endif
 int  ui_backend_usb_mode_get(void);     void ui_backend_usb_mode_set(int v);
 bool ui_backend_lowbat_trip_get(void);  void ui_backend_lowbat_trip_set(bool v);
 bool ui_backend_no_intro_get(void);     void ui_backend_no_intro_set(bool v);
@@ -95,6 +104,7 @@ typedef struct {
     const char    *kind;
     ui_app_state_t state;
     bool           sd;
+    bool           extension_only;
 } ui_app_entry_t;
 int  ui_backend_applist_count(void);
 bool ui_backend_applist_get(int idx, ui_app_entry_t *out);

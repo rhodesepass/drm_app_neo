@@ -15,11 +15,19 @@
 #include "utils/respath.h"
 #include "ui/font_registry.h"
 
-// 可选图片通用校验规则（优化版：仅检查文件存在性，不加载图片）：
-// - json字段不存在 / 非字符串 / 空字符串 => 视为不存在，dst置空
-// - 若存在且不为空：join到绝对路径，检查文件存在且可读
-// - 不满足 => 视为不存在，dst置空
-// 注意：图片格式/尺寸验证推迟到实际加载时进行
+static bool asset_path(char *out, size_t size, const char *base, const char *rel)
+{
+    if (!rel || !*rel || strchr(rel, '\\')) return false;
+    for (const char *p = rel; ; ) {
+        size_t n = strcspn(p, "/");
+        if (!n || (n == 1 && *p == '.') || (n == 2 && !memcmp(p, "..", 2))) return false;
+        if (!p[n]) break;
+        p += n + 1;
+    }
+    int len = snprintf(out, size, "%s/%s", base, rel);
+    return len >= 0 && (size_t)len < size;
+}
+
 static void validate_optional_image_path(
     prts_t *prts,
     const char *op_dir,
@@ -35,17 +43,11 @@ static void validate_optional_image_path(
         return;
     }
 
-    char abs_path[256];
-    abs_path[0] = '\0';
-    join_path(abs_path, sizeof(abs_path), op_dir, rel_path);
-
-    // 仅检查文件存在和可读性，不加载图片（性能优化）
-    if (!file_exists_readable(abs_path)) {
+    if (!asset_path(dst, dst_sz, op_dir, rel_path) ||
+        (!PRTS_INDEXED && !file_exists_readable(dst))) {
+        dst[0] = '\0';
         parse_log_file(prts->parse_log_f, (char*)op_dir, (char*)field_for_log, PARSE_LOG_WARN);
-        return;
     }
-
-    safe_strcpy(dst, dst_sz, abs_path);
 }
 
 static int parse_transition_obj(
@@ -394,7 +396,7 @@ static int parse_spine_options(prts_t *prts, const char *path, cJSON *options, o
     p->duration = (int)duration;
     p->spine_special_cooldown = (float)cooldown;
     p->spine_special_probability = (float)probability;
-    join_path(p->spine_path, sizeof(p->spine_path), path, asset);
+    if (!asset_path(p->spine_path, sizeof(p->spine_path), path, asset)) goto invalid;
     return 0;
 invalid:
     parse_log_file(prts->parse_log_f, (char *)path, (char *)error, PARSE_LOG_ERROR);
@@ -402,21 +404,14 @@ invalid:
 }
 #endif
 
-static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,char * path,prts_source_t source,int index);
-
-int prts_operator_try_load(prts_t *prts,prts_operator_entry_t* operator,char * path,prts_source_t source,int index){
-    int ret = operator_try_load_inner(prts, operator, path, source, index);
-    if (ret != 0 && path && path[0] != '\0')
-        parse_log_dump_context(prts->parse_log_f, path, PRTS_ASSET_CONFIG_FILENAME);
-    return ret;
-}
-
-static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,char * path,prts_source_t source,int index){
+static int operator_from_config(prts_t *prts, prts_operator_entry_t *operator, const char *path,
+                                prts_source_t source, int index, cJSON *json)
+{
     if (!path || strlen(path) == 0) {
         return -1;
     }
     if (!operator) {
-        parse_log_file(prts->parse_log_f, path, "operator 指针为空", PARSE_LOG_ERROR);
+        parse_log_file(prts->parse_log_f, (char *)path, "operator 指针为空", PARSE_LOG_ERROR);
         return -1;
     }
     memset(operator, 0, sizeof(*operator));
@@ -428,28 +423,10 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
     operator->transition_loop.type = TRANSITION_TYPE_NONE;
     operator->transition_loop.background_color = 0xFF000000u;
 
-    char cfg_path[256];
-    join_path(cfg_path, sizeof(cfg_path), path, PRTS_ASSET_CONFIG_FILENAME);
-
-    size_t json_len = 0;
-    char *buf = read_file_all(cfg_path, &json_len);
-    if (!buf) {
-        parse_log_file(prts->parse_log_f, path, PRTS_ASSET_CONFIG_FILENAME "不存在或读取失败", PARSE_LOG_ERROR);
-        return -1;
-    }
-
-    cJSON *json = cJSON_Parse(buf);
-    free(buf);
-    if(json == NULL){
-        parse_log_file(prts->parse_log_f, path, PRTS_ASSET_CONFIG_FILENAME "解析失败", PARSE_LOG_ERROR);
-        return -1;
-    }
-
     // ===== version =====
     cJSON *ver = cJSON_GetObjectItem(json, "version");
     if (!ver || !cJSON_IsNumber(ver) || ver->valueint > PRTS_ASSET_VERSION_NUMBER) {
-        parse_log_file(prts->parse_log_f, path, "version 校验失败", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
+        parse_log_file(prts->parse_log_f, (char *)path, "version 校验失败", PARSE_LOG_ERROR);
         return -1;
     }
 
@@ -463,13 +440,11 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
 
     const char *uuid_str = json_get_string(json, "uuid");
     if (!uuid_str || uuid_str[0] == '\0') {
-        parse_log_file(prts->parse_log_f, path, "缺少字段 uuid", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
+        parse_log_file(prts->parse_log_f, (char *)path, "缺少字段 uuid", PARSE_LOG_ERROR);
         return -1;
     }
     if (uuid_parse(uuid_str, &operator->uuid) != 0) {
-        parse_log_file(prts->parse_log_f, path, "uuid 解析失败", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
+        parse_log_file(prts->parse_log_f, (char *)path, "uuid 解析失败", PARSE_LOG_ERROR);
         return -1;
     }
 
@@ -484,9 +459,9 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
     } else {
         char abs_icon[256];
         abs_icon[0] = '\0';
-        join_path(abs_icon, sizeof(abs_icon), path, icon);
-        if (!file_exists_readable(abs_icon)) {
-            parse_log_file(prts->parse_log_f, path, "icon 文件不存在，使用默认icon", PARSE_LOG_WARN);
+        if (!asset_path(abs_icon, sizeof(abs_icon), path, icon) ||
+            (!PRTS_INDEXED && !file_exists_readable(abs_icon))) {
+            parse_log_file(prts->parse_log_f, (char *)path, "icon 文件不存在，使用默认icon", PARSE_LOG_WARN);
             safe_strcpy(operator->icon_path, sizeof(operator->icon_path), respath_lvfs(RES_DEFAULT_ICON_FILE));
         } else {
             set_lvgl_path(operator->icon_path, sizeof(operator->icon_path), abs_icon);
@@ -517,20 +492,17 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
     // ===== loop / intro videos =====
     cJSON *loop = cJSON_GetObjectItem(json, "loop");
     if (!loop || !cJSON_IsObject(loop)) {
-        parse_log_file(prts->parse_log_f, path, "缺少对象 loop", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
+        parse_log_file(prts->parse_log_f, (char *)path, "缺少对象 loop", PARSE_LOG_ERROR);
         return -1;
     }
     const char *loop_file = json_get_string(loop, "file");
     if (!loop_file || loop_file[0] == '\0') {
-        parse_log_file(prts->parse_log_f, path, "缺少 loop.file", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
+        parse_log_file(prts->parse_log_f, (char *)path, "缺少 loop.file", PARSE_LOG_ERROR);
         return -1;
     }
-    join_path(operator->loop_video.path, sizeof(operator->loop_video.path), path, loop_file);
-    if (!file_exists_readable(operator->loop_video.path)) {
-        parse_log_file(prts->parse_log_f, path, "loop.file 文件不存在", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
+    if (!asset_path(operator->loop_video.path, sizeof(operator->loop_video.path), path, loop_file) ||
+        (!PRTS_INDEXED && !file_exists_readable(operator->loop_video.path))) {
+        parse_log_file(prts->parse_log_f, (char *)path, "loop.file 文件不存在", PARSE_LOG_ERROR);
         return -1;
     }
 
@@ -545,19 +517,16 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
         const char *intro_file = json_get_string(intro, "file");
         if (operator->intro_video.enabled) {
             if (!intro_file || intro_file[0] == '\0') {
-                parse_log_file(prts->parse_log_f, path, "intro.enabled=true 但缺少 intro.file", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "intro.enabled=true 但缺少 intro.file", PARSE_LOG_ERROR);
                 return -1;
             }
             if (operator->intro_video.duration <= 0) {
-                parse_log_file(prts->parse_log_f, path, "intro.enabled=true 但 duration<=0", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "intro.enabled=true 但 duration<=0", PARSE_LOG_ERROR);
                 return -1;
             }
-            join_path(operator->intro_video.path, sizeof(operator->intro_video.path), path, intro_file);
-            if (!file_exists_readable(operator->intro_video.path)) {
-                parse_log_file(prts->parse_log_f, path, "intro.file 文件不存在", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+            if (!asset_path(operator->intro_video.path, sizeof(operator->intro_video.path), path, intro_file) ||
+                (!PRTS_INDEXED && !file_exists_readable(operator->intro_video.path))) {
+                parse_log_file(prts->parse_log_f, (char *)path, "intro.file 文件不存在", PARSE_LOG_ERROR);
                 return -1;
             }
         } else {
@@ -569,12 +538,10 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
     // ===== transitions (only keep params: duration/image/background_color) =====
     cJSON *tr_in = cJSON_GetObjectItem(json, "transition_in");
     if (parse_transition_obj(prts, path, "transition_in", tr_in, &operator->transition_in) != 0) {
-        cJSON_Delete(json);
         return -1;
     }
     cJSON *tr_lp = cJSON_GetObjectItem(json, "transition_loop");
     if (parse_transition_obj(prts, path, "transition_loop", tr_lp, &operator->transition_loop) != 0) {
-        cJSON_Delete(json);
         return -1;
     }
 
@@ -592,15 +559,13 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
         } else if (strcmp(ov_type, "arknights") == 0) {
             operator->opinfo_params.type = OPINFO_TYPE_ARKNIGHTS;
             if (!opt || !cJSON_IsObject(opt)) {
-                parse_log_file(prts->parse_log_f, path, "overlay.type=arknights 但 options 不存在", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.type=arknights 但 options 不存在", PARSE_LOG_ERROR);
                 return -1;
             }
             // appear_time
             int appear_time = json_get_int(opt, "appear_time", 0);
             if (appear_time <= 0) {
-                parse_log_file(prts->parse_log_f, path, "overlay.options.appear_time<=0", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.appear_time<=0", PARSE_LOG_ERROR);
                 return -1;
             }
             operator->opinfo_params.appear_time = appear_time;
@@ -637,23 +602,21 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
         } else if (strcmp(ov_type, "spine") == 0) {
 #if EPASS_ENABLE_SPINE && OVERLAY_USE_C8
             if (parse_spine_options(prts, path, opt, &operator->opinfo_params) != 0) {
-                cJSON_Delete(json); return -1;
+                return -1;
             }
 #else
-            parse_log_file(prts->parse_log_f, path, "此构建未开启 Spine C8", PARSE_LOG_ERROR);
-            cJSON_Delete(json); return -1;
+            parse_log_file(prts->parse_log_f, (char *)path, "此构建未开启 Spine C8", PARSE_LOG_ERROR);
+            return -1;
 #endif
         } else if (strcmp(ov_type, "custom") == 0) {
             operator->opinfo_params.type = OPINFO_TYPE_CUSTOM;
             if (!opt || !cJSON_IsObject(opt)) {
-                parse_log_file(prts->parse_log_f, path, "overlay.type=custom 但 options 不存在", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.type=custom 但 options 不存在", PARSE_LOG_ERROR);
                 return -1;
             }
             int appear_time = json_get_int(opt, "appear_time", 0);
             if (appear_time <= 0) {
-                parse_log_file(prts->parse_log_f, path, "overlay.options.appear_time<=0", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.appear_time<=0", PARSE_LOG_ERROR);
                 return -1;
             }
             operator->opinfo_params.appear_time = appear_time;
@@ -663,25 +626,22 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
             cJSON *arr = cJSON_GetObjectItem(opt, "elements");
             int count = (arr && cJSON_IsArray(arr)) ? cJSON_GetArraySize(arr) : 0;
             if (count <= 0) {
-                parse_log_file(prts->parse_log_f, path, "overlay.options.elements 缺失或为空", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.elements 缺失或为空", PARSE_LOG_ERROR);
                 return -1;
             }
             if (count > OPINFO_ELEMENTS_MAX) {
-                parse_log_file(prts->parse_log_f, path, "overlay.options.elements 超过上限，超出部分忽略", PARSE_LOG_WARN);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.elements 超过上限，超出部分忽略", PARSE_LOG_WARN);
                 count = OPINFO_ELEMENTS_MAX;
             }
 
             olopinfo_element_t *els = calloc((size_t)count, sizeof(olopinfo_element_t));
             if (!els) {
-                parse_log_file(prts->parse_log_f, path, "elements 内存分配失败", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "elements 内存分配失败", PARSE_LOG_ERROR);
                 return -1;
             }
             for (int i = 0; i < count; i++) {
                 if (parse_custom_element(prts, path, cJSON_GetArrayItem(arr, i), &els[i]) != 0) {
                     free(els);
-                    cJSON_Delete(json);
                     return -1;
                 }
             }
@@ -691,21 +651,18 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
         } else if (strcmp(ov_type, "image") == 0) {
             operator->opinfo_params.type = OPINFO_TYPE_IMAGE;
             if (!opt || !cJSON_IsObject(opt)) {
-                parse_log_file(prts->parse_log_f, path, "overlay.type=image 但 options 不存在", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.type=image 但 options 不存在", PARSE_LOG_ERROR);
                 return -1;
             }
             int appear_time = json_get_int(opt, "appear_time", 0);
             if (appear_time <= 0) {
-                parse_log_file(prts->parse_log_f, path, "overlay.options.appear_time<=0", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.appear_time<=0", PARSE_LOG_ERROR);
                 return -1;
             }
             operator->opinfo_params.appear_time = appear_time;
             operator->opinfo_params.duration = json_get_int(opt, "duration", 0);
             if (operator->opinfo_params.duration <= 0) {
-                parse_log_file(prts->parse_log_f, path, "overlay.options.duration<=0", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.duration<=0", PARSE_LOG_ERROR);
                 return -1;
             }
 
@@ -714,13 +671,11 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
 
             // 翻译成单个静态 image 元素
             if (overlay_opinfo_build_image_elements(&operator->opinfo_params) != 0) {
-                parse_log_file(prts->parse_log_f, path, "image 元素列表构建失败", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
+                parse_log_file(prts->parse_log_f, (char *)path, "image 元素列表构建失败", PARSE_LOG_ERROR);
                 return -1;
             }
         } else {
-            parse_log_file(prts->parse_log_f, path, "overlay.type 不合法", PARSE_LOG_ERROR);
-            cJSON_Delete(json);
+            parse_log_file(prts->parse_log_f, (char *)path, "overlay.type 不合法", PARSE_LOG_ERROR);
             return -1;
         }
     }
@@ -738,11 +693,68 @@ static int operator_try_load_inner(prts_t *prts,prts_operator_entry_t* operator,
     operator->transition_loop.src_upscale = upscale;
     operator->transition_loop.src_downscale = downscale;
 
-    cJSON_Delete(json);
     return 0;
 }
 
-int prts_operator_scan_assets(prts_t *prts,char* dirpath,prts_source_t source){
+#if PRTS_INDEXED
+#include "fallback_config.h"
+
+int prts_load_builtin_operator(prts_t *prts, prts_operator_entry_t *entry)
+{
+    cJSON *config = cJSON_Parse(epass_fallback_config);
+    int ret = config ? operator_from_config(prts, entry, respath(PRTS_FALLBACK_ASSET_SUBDIR),
+                                            PRTS_SOURCE_NAND, 0, config) : -1;
+    cJSON_Delete(config);
+    return ret;
+}
+
+int prts_operators_from_index(prts_t *prts, cJSON *root, prts_operator_found_cb found, void *user)
+{
+    int errors = 0;
+    cJSON *record;
+    cJSON_ArrayForEach(record, cJSON_GetObjectItemCaseSensitive(root, "items")) {
+        if (prts->operator_count >= PRTS_OPERATORS_MAX) { ++errors; break; }
+        const char *storage = json_get_string(record, "storage");
+        const char *name = json_get_string(record, "dirName");
+        cJSON *config = cJSON_GetObjectItemCaseSensitive(record, "config");
+        if (!storage || (strcmp(storage, "nand") && strcmp(storage, "sd")) ||
+            !name || !*name || *name == '.' || strchr(name, '/') || strchr(name, '\\') ||
+            !cJSON_IsObject(config)) { ++errors; continue; }
+        prts_source_t source = !strcmp(storage, "sd") ? PRTS_SOURCE_SD : PRTS_SOURCE_NAND;
+        char path[512];
+        int n = snprintf(path, sizeof(path), "%s%s", source == PRTS_SOURCE_SD ? PRTS_ASSET_DIR_SD : PRTS_ASSET_DIR, name);
+        if (n < 0 || (size_t)n >= sizeof(path)) { ++errors; continue; }
+        prts_operator_entry_t *entry = calloc(1, sizeof(*entry));
+        if (!entry) { ++errors; break; }
+        if (operator_from_config(prts, entry, path, source, prts->operator_count, config)) {
+            prts_operator_entry_free(entry);
+            free(entry);
+            ++errors;
+            continue;
+        }
+        prts->operators[prts->operator_count++] = entry;
+        if (found) found(prts, entry, user);
+    }
+    return errors;
+}
+#else
+int prts_operator_try_load(prts_t *prts, prts_operator_entry_t *entry, char *path,
+                           prts_source_t source, int index)
+{
+    char file[512];
+    if (!asset_path(file, sizeof(file), path, PRTS_ASSET_CONFIG_FILENAME)) return -1;
+    size_t length;
+    char *bytes = read_file_all(file, &length);
+    cJSON *json = bytes ? cJSON_ParseWithLength(bytes, length) : NULL;
+    free(bytes);
+    int ret = json ? operator_from_config(prts, entry, path, source, index, json) : -1;
+    cJSON_Delete(json);
+    if (ret) parse_log_dump_context(prts->parse_log_f, path, PRTS_ASSET_CONFIG_FILENAME);
+    return ret;
+}
+
+int prts_operator_scan_assets(prts_t *prts, char *dirpath, prts_source_t source,
+                              prts_operator_found_cb found, void *userdata){
     int error_cnt = 0;
     char path[128];
     DIR *dir = opendir(dirpath);
@@ -765,24 +777,29 @@ int prts_operator_scan_assets(prts_t *prts,char* dirpath,prts_source_t source){
             parse_log_file(prts->parse_log_f, dirpath, "素材数量超过最大值", PARSE_LOG_WARN);
             break;
         }
-        // 干员数组按需扩容（realloc 可能搬家，entry 指针必须每次现取）
-        if (prts_operators_reserve(prts, prts->operator_count + 1) != 0) {
-            parse_log_file(prts->parse_log_f, dirpath, "干员数组扩容失败", PARSE_LOG_ERROR);
+        prts_operator_entry_t *candidate = calloc(1, sizeof(*candidate));
+        if (!candidate) {
+            parse_log_file(prts->parse_log_f, dirpath, "分配干员条目失败", PARSE_LOG_ERROR);
             error_cnt++;
             break;
         }
 
         join_path(path, sizeof(path), dirpath, entry->d_name);
-        if (prts_operator_try_load(prts, &prts->operators[prts->operator_count], path, source, prts->operator_count) == 0) {
+        if (prts_operator_try_load(prts, candidate, path, source, prts->operator_count) == 0) {
+            prts->operators[prts->operator_count] = candidate;
             prts->operator_count++;
+            if (found) found(prts, candidate, userdata);
         }
         else{
+            prts_operator_entry_free(candidate);
+            free(candidate);
             error_cnt ++;
         }
     }
     closedir(dir);
     return error_cnt;
 }
+#endif
 #ifndef APP_RELEASE
 void prts_operator_log_entry(prts_operator_entry_t* operator){
     log_debug("name: %s", operator->operator_name);

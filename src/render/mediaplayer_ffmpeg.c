@@ -169,6 +169,7 @@ static void *mp_decode_thread(void *param)
     mp_ff_priv_t *p = (mp_ff_priv_t *)mp->priv;
     unsigned int outputs = 0;
     long long next_frame_time;
+    int failure = MP_PLAY_UNAVAILABLE;
 
     log_info("==> mp_decode(ffmpeg) Thread Started! dur=%uus", mp->frame_duration_us);
 
@@ -206,8 +207,10 @@ static void *mp_decode_thread(void *param)
         }
 
         /* 先备货再睡档期（软解无 DPB 重排延迟，直接解一帧） */
-        if (mp_ff_next_frame(mp) < 0)
+        if (mp_ff_next_frame(mp) < 0) {
+            failure = MP_PLAY_ERROR;
             goto decode_error;
+        }
         if (mp_ff_blit_to_slot(mp, slot) < 0)
             goto decode_error;
         av_frame_unref(p->frame);
@@ -245,6 +248,7 @@ static void *mp_decode_thread(void *param)
 decode_error:
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     mp->thread.state |= MEDIAPLAYER_DECODER_ERROR | MEDIAPLAYER_DECODER_EXIT;
+    mp->thread.error_result = failure;
     pthread_rwlock_unlock(&mp->thread.rwlock);
     log_error("==> mp_decode(ffmpeg) Thread Ended (error)!");
     pthread_exit(NULL);
@@ -324,6 +328,7 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     const AVCodec *codec = NULL;
     AVStream *st;
     AVRational fr;
+    int result = MP_PLAY_ERROR;
 
     /* 先清上一会话的错误位，理由同设备后端(失败路径不会走到下面的启动段) */
     pthread_rwlock_wrlock(&mp->thread.rwlock);
@@ -356,8 +361,10 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     st = p->fmt->streams[p->stream_idx];
 
     p->dec = avcodec_alloc_context3(codec);
-    if (!p->dec)
+    if (!p->dec) {
+        result = MP_PLAY_UNAVAILABLE;
         goto error;
+    }
     if (avcodec_parameters_to_context(p->dec, st->codecpar) < 0 ||
         avcodec_open2(p->dec, codec, NULL) < 0) {
         log_error("codec open err");
@@ -371,6 +378,7 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
     mp->display_width = p->dec->width;
     mp->display_height = p->dec->height;
 
+    result = MP_PLAY_UNAVAILABLE;
     if (video_layer_ensure_mount(mp->display_width, mp->display_height) < 0)
         goto error;
 
@@ -415,7 +423,7 @@ static int mp_prepare_and_spawn(mediaplayer_t *mp)
 
 error:
     mp_close_session(mp);
-    return -1;
+    return result;
 }
 
 static pthread_mutex_t play_gate = PTHREAD_MUTEX_INITIALIZER;
@@ -447,7 +455,7 @@ bool mediaplayer_playback_held(const mediaplayer_t *mp)
     return atomic_load(&play_held) != 0;
 }
 
-int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
+int mediaplayer_play_video(mediaplayer_t *mp, const char *file, bool prts_owned)
 {
     int ret;
     if (!mp || !file) {
@@ -458,17 +466,18 @@ int mediaplayer_play_video(mediaplayer_t *mp, const char *file)
     pthread_mutex_lock(&play_gate);
     if (atomic_load(&play_held)) {
         pthread_mutex_unlock(&play_gate);
-        return -1;
+        return MP_PLAY_BUSY;
     }
     if (atomic_load(&mp->running)) {
         pthread_mutex_unlock(&play_gate);
         log_error("mediaplayer is running");
-        return -1;
+        return MP_PLAY_BUSY;
     }
 
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     snprintf(mp->input_path, sizeof(mp->input_path), "%s", file);
     pthread_rwlock_unlock(&mp->thread.rwlock);
+    mp->prts_owned = prts_owned;
 
     ret = mp_prepare_and_spawn(mp);
     pthread_mutex_unlock(&play_gate);
@@ -564,6 +573,7 @@ int mediaplayer_start(mediaplayer_t *mp)
     pthread_rwlock_wrlock(&mp->thread.rwlock);
     snprintf(mp->input_path, sizeof(mp->input_path), "%s", mp->video_path);
     pthread_rwlock_unlock(&mp->thread.rwlock);
+    mp->prts_owned = false;
 
     ret = mp_prepare_and_spawn(mp);
     pthread_mutex_unlock(&play_gate);
@@ -600,14 +610,22 @@ bool mediaplayer_source_lost(mediaplayer_t *mp)
     return lost;
 }
 
-bool mediaplayer_decode_error(mediaplayer_t *mp)
+int mediaplayer_reap_decode_error(mediaplayer_t *mp, char *prts_path, size_t path_size)
 {
-    int state;
-    if (!mp)
-        return false;
+    int result = 0;
+    if (path_size) prts_path[0] = '\0';
+    if (!mp || !atomic_load(&mp->running))
+        return 0;
+    pthread_mutex_lock(&play_gate);
     pthread_rwlock_rdlock(&mp->thread.rwlock);
-    state = mp->thread.state;
+    if (atomic_load(&mp->running) && (mp->thread.state & MEDIAPLAYER_DECODER_ERROR))
+        result = mp->thread.error_result;
     pthread_rwlock_unlock(&mp->thread.rwlock);
-    return (state & MEDIAPLAYER_DECODER_ERROR) &&
-           !(state & MEDIAPLAYER_SOURCE_LOST);
+    if (result) {
+        if (mp->prts_owned && path_size)
+            snprintf(prts_path, path_size, "%s", mp->input_path);
+        stop_playback(mp);
+    }
+    pthread_mutex_unlock(&play_gate);
+    return result;
 }

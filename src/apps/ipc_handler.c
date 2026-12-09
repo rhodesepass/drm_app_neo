@@ -81,9 +81,11 @@ inline static int handle_prts_get_status(apps_t *apps, ipc_req_t *req, ipc_resp_
         return sizeof(ipc_resp_type_t);
     }
     prts_t *prts = apps->prts;
+    pthread_mutex_lock(&prts->catalog_lock);
     resp->prts_status.state = prts->state;
     resp->prts_status.operator_count = prts->operator_count;
     resp->prts_status.operator_index = prts->operator_index;
+    pthread_mutex_unlock(&prts->catalog_lock);
     resp->type = IPC_RESP_OK;
     return calculate_ipc_resp_size_by_req(req->type);
 }
@@ -98,14 +100,13 @@ inline static int handle_prts_set_operator(apps_t *apps, ipc_req_t *req, ipc_res
     int operator_index = req->prts_set_operator.operator_index;
     
     // 验证索引有效性
-    if(operator_index < 0 || operator_index >= prts->operator_count){
+    if(!prts_request_set_operator(prts, operator_index)){
         log_error("handle_prts_set_operator: invalid operator_index: %d (count: %d)", 
                   operator_index, prts->operator_count);
         resp->type = IPC_RESP_ERROR_INVALID_REQUEST;
         return sizeof(ipc_resp_type_t);
     }
     
-    prts_request_set_operator(prts, operator_index);
     resp->type = IPC_RESP_OK;
     return calculate_ipc_resp_size_by_req(req->type);
 }
@@ -118,16 +119,17 @@ inline static int handle_prts_get_operator_info(apps_t *apps, ipc_req_t *req, ip
     }
     prts_t *prts = apps->prts;
     int operator_index = req->prts_get_operator.operator_index;
-    
+    pthread_mutex_lock(&prts->catalog_lock);
     // 验证索引有效性
     if(operator_index < 0 || operator_index >= prts->operator_count){
         log_error("handle_prts_get_operator_info: invalid operator_index: %d (count: %d)", 
                   operator_index, prts->operator_count);
+        pthread_mutex_unlock(&prts->catalog_lock);
         resp->type = IPC_RESP_ERROR_INVALID_REQUEST;
         return sizeof(ipc_resp_type_t);
     }
     
-    prts_operator_entry_t *operator = &prts->operators[operator_index];
+    prts_operator_entry_t *operator = prts->operators[operator_index];
     resp->prts_operator_info.operator_index = operator->index;
     strncpy(resp->prts_operator_info.operator_name, operator->operator_name, 
             sizeof(resp->prts_operator_info.operator_name));
@@ -137,6 +139,7 @@ inline static int handle_prts_get_operator_info(apps_t *apps, ipc_req_t *req, ip
     strncpy(resp->prts_operator_info.icon_path, operator->icon_path, 
             sizeof(resp->prts_operator_info.icon_path));
     resp->prts_operator_info.source = operator->source;
+    pthread_mutex_unlock(&prts->catalog_lock);
     resp->type = IPC_RESP_OK;
     return calculate_ipc_resp_size_by_req(req->type);
 }
@@ -259,10 +262,10 @@ inline static int handle_mediaplayer_set_video_path(ipc_req_t *req, ipc_resp_t *
     }
     // 这是"直接设置并播放"
     mediaplayer_stop(&g_mediaplayer);
-    int ret = mediaplayer_play_video(&g_mediaplayer, req->mediaplayer_video_path.path);
+    int ret = mediaplayer_play_video(&g_mediaplayer, req->mediaplayer_video_path.path, false);
     if(ret != 0){
         log_error("handle_mediaplayer_set_video_path: mediaplayer_play_video failed");
-        ui_warning(UI_WARNING_VIDEO_DECODE_ERROR);
+        ui_warning_playback(ret);
         resp->type = IPC_RESP_ERROR_INVALID_REQUEST;
         return sizeof(ipc_resp_type_t);
     }
@@ -295,9 +298,10 @@ static void overlay_transition_middle_cb_video(void* userdata, bool is_last){
         return;
     }
     mediaplayer_stop(&g_mediaplayer);
-    if(mediaplayer_play_video(&g_mediaplayer, data->video_path) != 0){
+    int rc = mediaplayer_play_video(&g_mediaplayer, data->video_path, false);
+    if(rc != 0){
         log_error("overlay_transition_middle_cb_video: play_video failed: %s", data->video_path);
-        ui_warning(UI_WARNING_VIDEO_DECODE_ERROR);
+        ui_warning_playback(rc);
     }
 }
 

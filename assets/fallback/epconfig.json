@@ -7,7 +7,7 @@
     "intro": {
         "enabled": true,
         "file": "intro.mp4",
-        "duration": 3350000
+        "duration": 5050000
     },
     "loop": {
         "file": "loop_1.mp4"
