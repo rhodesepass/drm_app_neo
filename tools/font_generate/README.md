@@ -42,6 +42,7 @@ python3 tools/font_generate/subset_fonts.py
 - **思源黑 (BODY) / 思源宋 (TITLE)**：`common_char.txt`（3500 通用字）+ 方舟干员名
   （`character_table.json`，可选）+ 源码里出现的所有中日文字面量 + 假名/中文标点整段。
   丢弃 GSUB/GPOS —— 只做横排定字号位图渲染，用不到连字/字距，这一刀是体积大头。
+- 学生资料卡的思源黑体额外保留 JIS X 0208 第一水准汉字及髙、﨑、凜、眞、櫻、澤。PC 独立裁剪时从 Python 的 `euc_jp` 编解码器还原这部分字表。需要与设备完全一致时，直接使用 Buildroot 的 `epass-fonts` 生成的 `SourceHanSansSC-Regular.otf`。
 - **FontAwesome Solid (ICON)**：只留 `src/icons.h` 用到的私有区码点，外加全套
   `LV_SYMBOL`（LVGL 内建控件经文字字体 fallback 落到这里）。
 - **BebasNeue (DISPLAY)**：拉丁小字体，原样拷贝。

@@ -12,6 +12,15 @@ typedef enum {
     OPINFO_TYPE_CUSTOM,
     OPINFO_TYPE_NONE,
     OPINFO_TYPE_SPINE,
+    OPINFO_TYPE_BLUEARCHIVE,
+    OPINFO_TYPE_ENDFIELD,
+    OPINFO_TYPE_BANGDREAM,
+    OPINFO_TYPE_STARRAIL,
+    OPINFO_TYPE_MANOSABA,
+    OPINFO_TYPE_GENSHIN,
+    OPINFO_TYPE_ZZZ,
+    OPINFO_TYPE_WUWA,
+    OPINFO_TYPE_DANGANRONPA,
 } opinfo_type_t;
 
 // ============================================================================
@@ -20,7 +29,7 @@ typedef enum {
 // 两种 overlay.type 在解析阶段被翻译成一张"元素列表"，由同一个 worker 状态机驱动：
 //   - image  -> 1 个静态 image 元素
 //   - custom -> epconfig.json 里 overlay.options.elements 的直接映射
-// arknights 使用专用的模板绘制路径。
+// bluearchive 可用整图，也可由学生资料和素材包内的可选徽标生成。
 // ============================================================================
 
 typedef enum {
@@ -106,6 +115,21 @@ typedef struct {
     uint32_t* image_addr;
 } olopinfo_element_t;
 
+enum { ACADEMY_SCHOOL_LOGO, ACADEMY_CLUB_LOGO, ACADEMY_LOGO, ACADEMY_LOGO_COUNT };
+enum { PASS_ICON, PASS_LOGO, PASS_IMAGE_COUNT };
+
+typedef struct {
+    char name[96], alias[96], group[96], role[96];
+    char code[48], tag[64], quote[192], detail[160];
+    int rating;
+} pass_profile_t;
+
+typedef struct {
+    char family_name[64], family_reading[64], given_name[64];
+    char english_name[96], short_name[64];
+    char school[96], club[96], birthday[24], cv[80];
+} academy_profile_t;
+
 typedef struct olopinfo_params {
     opinfo_type_t type;
 
@@ -132,12 +156,17 @@ typedef struct olopinfo_params {
     // image 类型：图片路径（build 后转入元素）
     char image_path[128];
 
-    // arknights 带有简单动态效果的明日方舟通行证模板（专用实现，不走元素引擎）
+    // 仅结构化 bluearchive 分配，所有权与 elements 相同。
+    academy_profile_t *academy;
+    pass_profile_t *profile;
+
+    // arknights / endfield 文字与图片
     char operator_name[20];
     char operator_code[40];
     char barcode_text[40];
     char staff_text[40];
     char aux_text[256];
+    bool opaque_panel;
 
     char class_path[128];
     int class_w;
@@ -153,8 +182,7 @@ typedef struct olopinfo_params {
     char top_right_bar_text[40]; // 非空时覆盖 top_right_bar 内嵌文字
     uint32_t color;
 
-    // 统一元素列表：image / custom 解析后落到这里（堆分配、精确大小，归 operator entry 所有，
-    // 用 overlay_opinfo_free_elements 释放）；arknights 类型不用
+    // image / bluearchive / custom 的元素归 operator entry 所有，由 overlay_opinfo_free_elements 释放。
     int element_count;
     olopinfo_element_t* elements;
 

@@ -23,7 +23,11 @@ if(GIT_FOUND AND EXISTS "${EPASS_VERSION_SOURCE}/.git")
       ERROR_QUIET
   )
 elseif(EPASS_SOURCE_REVISION)
-  set(GIT_TAG "build")
+  if(EPASS_RELEASE_VERSION)
+    set(GIT_TAG "${EPASS_RELEASE_VERSION}")
+  else()
+    set(GIT_TAG "build")
+  endif()
   string(SUBSTRING "${EPASS_SOURCE_REVISION}" 0 8 GIT_COMMIT)
 else()
   set(GIT_TAG "local")
@@ -231,6 +235,15 @@ endif()
 # 平台无关的公共源；显示/视频/按键三个后端缝按 target 追加：
 #   设备 = drm_warpper.c + mediaplayer.c(链 srgnvdec) + key_enc_evdev.c
 #   PC   = drm_warpper_sdl.c + mediaplayer_ffmpeg.c + key_sdl.c
+set(EPASS_PASS_SOURCES
+  src/overlay/pass_cards.c
+  src/overlay/pass_theme.c
+  src/overlay/pass_stage.c
+  src/overlay/pass_celestial.c
+  src/overlay/pass_signal.c
+  src/overlay/pass_verdict.c
+)
+
 set(EPASS_SOURCES
   src/main.c
 
@@ -300,6 +313,7 @@ set(EPASS_SOURCES
   src/overlay/overlay.c
   src/overlay/transitions.c
   src/overlay/opinfo.c
+  ${EPASS_PASS_SOURCES}
   src/overlay/spine.c
 
   src/utils/spsc_queue.c

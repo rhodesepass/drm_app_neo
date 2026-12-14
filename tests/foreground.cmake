@@ -1,6 +1,6 @@
 add_executable(test_foreground EXCLUDE_FROM_ALL
   tests/test_foreground.c
-  src/overlay/overlay.c src/overlay/transitions.c src/overlay/opinfo.c src/overlay/spine.c
+  src/overlay/overlay.c src/overlay/transitions.c src/overlay/opinfo.c ${EPASS_PASS_SOURCES} src/overlay/spine.c
   src/render/layer_animation.c src/render/c8pal.c src/render/fbdraw.c
   src/utils/timer.c src/utils/timer_backend_posix.c src/utils/log.c src/utils/misc.c
   src/utils/cJSON.c src/utils/cacheassets.c src/utils/code128.c src/utils/imgscale.c
@@ -24,14 +24,15 @@ target_include_directories(test_ui_palette PRIVATE src)
 target_link_libraries(test_ui_palette PRIVATE lvgl ${PNG_LIBRARIES} ${FREETYPE_LIBRARIES} m)
 
 function(add_opinfo_scan_test name screen)
-  add_executable(${name} EXCLUDE_FROM_ALL tests/test_opinfo_scan.c
+  add_executable(${name} EXCLUDE_FROM_ALL tests/test_opinfo_scan.c tests/test_pass_config.c
+    ${EPASS_PASS_SOURCES} src/utils/cJSON.c src/utils/uuid.c src/utils/respath.c
     src/render/c8pal.c src/render/fbdraw.c src/utils/cacheassets.c src/utils/code128.c
     src/utils/log.c src/utils/misc.c src/ui/font_registry.c)
   target_compile_definitions(${name} PRIVATE APP_RELEASE EPASS_PC_TARGET ${screen}
     FONT_REGISTRY_DIR="${FONT_DIR}" ASSET_DIR="${ASSETS_DIR}")
   target_compile_options(${name} PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
   target_link_options(${name} PRIVATE -Wl,--gc-sections)
-  target_include_directories(${name} PRIVATE ${LIBDRM_INCLUDE_DIRS} ${FREETYPE_INCLUDE_DIRS})
+  target_include_directories(${name} PRIVATE ${LIBDRM_INCLUDE_DIRS} ${FREETYPE_INCLUDE_DIRS} ${CMAKE_BINARY_DIR}/generated)
   target_link_libraries(${name} PRIVATE lvgl ${PNG_LIBRARIES} ${FREETYPE_LIBRARIES} m)
 endfunction()
 

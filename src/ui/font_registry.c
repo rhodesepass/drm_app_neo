@@ -49,7 +49,7 @@ static void resolve_font_path(const font_face_desc_t *face, char *out, size_t ou
 }
 
 // (role, px) -> lv_font_t* 缓存。组合很少，线性查找即可。
-#define FONT_CACHE_MAX 32
+#define FONT_CACHE_MAX 64
 typedef struct {
     font_role_t role;
     int px;            // 实际像素 (已套 S())

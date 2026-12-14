@@ -15,7 +15,7 @@ static const char *const names[] = {
     "预计续航",
 #endif
     "程序版本", "程序校验码", "程序生成时间", "内存", "操作系统",
-    "硬件型号",
+    "内核版本", "硬件型号",
 #if !EPASS_PLATFORM_F1C
     "芯片型号：", "触控 Chip ID", "触控 UID",
 #endif
@@ -30,6 +30,7 @@ static const char *const notes[] = {
     "当前运行的播放器版本。",
     "运行程序的 CRC32 校验码。", "播放器的编译时间。",
     "总内存、可用内存与空闲内存。", "当前系统名称与版本。",
+    "当前运行的内核版本。",
     "设备树中的硬件型号。",
 #if !EPASS_PLATFORM_F1C
     "芯片型号及 SID 产品编号。",

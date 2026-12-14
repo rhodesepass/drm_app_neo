@@ -60,7 +60,7 @@
 #define PRTS_TIMER_MAX 1024
 #define PRTS_OPERATOR_PARSE_LOG "/root/.epass/asset.log"
 #define PRTS_ORDER_FILE "/root/.epass/epass_oporder.txt"
-#define PRTS_ASSET_VERSION_NUMBER 2
+#define PRTS_ASSET_VERSION_NUMBER 3
 #define PRTS_ASSET_CONFIG_FILENAME "epconfig.json"
 #define PRTS_ASSET_DIR "/assets/"
 #define PRTS_ASSET_DIR_SD SD_MOUNT_POINT "/assets/"
@@ -361,7 +361,7 @@
 // custom 元素列表上限
 #define OPINFO_ELEMENTS_MAX 24
 
-#define OVERLAY_ANIMATION_OPINFO_ARKNIGHTS_DURATION 3000000u
+#define OPINFO_PASS_DURATION_US 3000000u
 #define OVERLAY_ARKNIGHTS_CORNER_RADIUS 192
 
 // ========== UI Configuration ==========

@@ -6,6 +6,7 @@
 #include <src/misc/lv_types.h>
 #include <string.h>
 #include "lvgl/src/font/lv_font.h"
+#include "lvgl/src/misc/lv_math.h"
 #include "lvgl/src/misc/lv_text_private.h"
 #include "ui_metrics.h"
 
@@ -145,6 +146,12 @@ int32_t fbdraw_text_width(const char* text, const lv_font_t* font, int32_t lette
 void fbdraw_text(fbdraw_fb_t* fb, fbdraw_rect_t* rect, const char* text, const lv_font_t* font, uint32_t color,int32_t line_h,int32_t letter_space) {
     uint32_t rgb = color & 0x00FFFFFF;
     const uint8_t color_a = (color >> 24) & 0xFF;
+    if(!color_a) return;
+    // 同一次排版的字色固定。用覆盖率查上次的底色和结果，避免字缘反复混色与反查。
+    uint16_t blended[256] = {0};
+    const int left = LV_MAX(0,rect->x);
+    const int right = LV_MIN(fb->width,rect->x + rect->w);
+    const int bottom = LV_MIN(fb->height,rect->y + rect->h);
     if (line_h <= 0) {
         line_h = (int32_t)lv_font_get_line_height(font);
     }
@@ -173,19 +180,18 @@ void fbdraw_text(fbdraw_fb_t* fb, fbdraw_rect_t* rect, const char* text, const l
             continue;
         }
 
-        /* 空白字符等无需绘制 */
-        if(g_dsc.box_w == 0 || g_dsc.box_h == 0) {
-            cursor_x += (int32_t)lv_font_get_glyph_width(font, codepoint, codepoint_next) + letter_space;
-            continue;
-        }
+        const int x = cursor_x + g_dsc.ofs_x;
+        // 收紧行高后高字形会越过排版框上缘，上方只裁到帧缓冲边界。
+        const int y = cursor_y + font->line_height - font->base_line - g_dsc.box_h - g_dsc.ofs_y;
+        cursor_x += (lv_text_is_marker(codepoint) ? 0 : g_dsc.adv_w) + letter_space;
+        const int first = LV_MAX(0,left-x), end = LV_MIN((int)g_dsc.box_w,right-x);
+        const int top = LV_MAX(0,-y), last = LV_MIN((int)g_dsc.box_h,bottom-y);
+        if(first >= end || top >= last) continue;
 
         lv_draw_buf_t * glyph_draw_buf = lv_draw_buf_create_ex(lv_draw_buf_get_font_handlers(),
                                                                g_dsc.box_w, g_dsc.box_h,
                                                                LV_COLOR_FORMAT_A8, LV_STRIDE_AUTO);
-        if(!glyph_draw_buf) {
-            cursor_x += (int32_t)lv_font_get_glyph_width(font, codepoint, codepoint_next) + letter_space;
-            continue;
-        }
+        if(!glyph_draw_buf) continue;
 
         g_dsc.req_raw_bitmap = 0;
         const lv_draw_buf_t * glyph_buf = (const lv_draw_buf_t *)lv_font_get_glyph_bitmap(&g_dsc, glyph_draw_buf);
@@ -194,37 +200,39 @@ void fbdraw_text(fbdraw_fb_t* fb, fbdraw_rect_t* rect, const char* text, const l
             const uint8_t * a8 = (const uint8_t *)glyph_buf->data;
             const uint32_t stride = glyph_buf->header.stride;
 
-            /* 参照 LVGL label 的基线计算：y 视为"行顶部" */
-            const int base_y = (int)cursor_y + (int)(font->line_height - font->base_line);
             const uint8_t src_r = (rgb >> 16) & 0xFF;
             const uint8_t src_g = (rgb >> 8) & 0xFF;
             const uint8_t src_b = rgb & 0xFF;
 
-            for(int row = 0; row < (int)g_dsc.box_h; ++row) {
+            for(int row = top; row < last; ++row) {
                 const uint8_t * a8_row = a8 + row * stride;
-                for(int col = 0; col < (int)g_dsc.box_w; ++col) {
+                for(int col = first; col < end; ++col) {
                     uint8_t pixel_alpha = a8_row[col];
-                    if(pixel_alpha == 0) continue;
                     if(color_a != 255) pixel_alpha = (uint8_t)(((uint32_t)pixel_alpha * color_a + 127u) / 255u);
+                    if(!pixel_alpha) continue;
 
-                    const int px = (int)cursor_x + (int)g_dsc.ofs_x + col;
-                    const int py = base_y - (int)g_dsc.box_h - (int)g_dsc.ofs_y + row;
-                    /* rect->y 是排版参考线不是裁剪线：font_registry 收紧过 line_height 的
-                     * 字体，基线上方(line_height - base_line)容不下最高字形（hinting 后的
-                     * 大写字母/汉字），墨迹会越出 rect 上缘 1~S(3) px，只按 fb 边界裁剪 */
-                    if(px < rect->x || px >= rect->x + rect->w || py >= rect->y + rect->h) continue;
-                    if(px < 0 || px >= fb->width || py < 0 || py >= fb->height) continue;
-
-                    fbdraw_blend_px(fb, px, py, src_r, src_g, src_b, pixel_alpha);
+                    if(fb->fmt != FBDRAW_FMT_C8){
+                        fbdraw_blend_px(fb, x+col, y+row, src_r, src_g, src_b, pixel_alpha);
+                        continue;
+                    }
+                    uint8_t *dst = (uint8_t *)fb->vaddr + ((y+row)*fb->width + x+col);
+                    uint8_t bg = pixel_alpha == 255 ? 0 : *dst;
+                    uint16_t hit = blended[pixel_alpha];
+                    if(hit && (hit >> 8) == bg){
+                        *dst = (uint8_t)hit;
+                    }else{
+                        uint32_t argb = c8pal_color(bg);
+                        fbdraw_blend_over_at(&argb, src_r, src_g, src_b, pixel_alpha);
+                        uint8_t index = c8pal_index(argb);
+                        *dst = index;
+                        blended[pixel_alpha] = (bg << 8) | index;
+                    }
                 }
             }
         }
 
         lv_font_glyph_release_draw_data(&g_dsc);
         lv_draw_buf_destroy(glyph_draw_buf);
-
-        /* glyph advance（含 kerning + letter_space） */
-        cursor_x += (int32_t)lv_font_get_glyph_width(font, codepoint, codepoint_next) + letter_space;
     }
 }
 

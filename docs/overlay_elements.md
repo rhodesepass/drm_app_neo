@@ -13,8 +13,122 @@
 |---|---|
 | `image` | 1 个静态 image 元素 |
 | `arknights` | 内置通行证，`appear_time` 到达后播放 3 秒扫描入场，切换干员时用 0.5 秒退场。主题色、文字与图标取自 `options` |
+| `bluearchive` | 学生资料自动排版，也支持整张透明图分区显现 |
+| `endfield` | 由干员资料生成黑黄信息牌，配合定位刻度、图标和分条退场 |
+| `bangdream`、`starrail`、`manosaba`、`genshin`、`zzz`、`wuwa`、`danganronpa_v3` | 由[共用资料字段](#七套主题通行证)生成不同的版式和动画 |
 | `spine` | [Spine 动画](spine_overlay.md) |
 | `custom` | 本文档描述的 `elements[]` 直接映射 |
+
+## 通行证配置示例
+
+下列片段分别作为 `epconfig.json` 中的 `overlay` 对象。`appear_time` 是开始前的等待时间，单位为微秒，必须大于零。模板使用 3 秒入场、0.5 秒退场。入场后装饰自动循环，姓名、台词和素材包标志保持原位。
+
+### 七套主题通行证
+
+七套模板共享一套结构化资料。保留顶层的 `uuid`、`loop`、`intro` 和视频转场配置，切换 `overlay.type` 即可换版式。程序不会根据文件名推测作品。
+
+```json
+{
+  "type": "danganronpa_v3",
+  "options": {
+    "appear_time": 300000,
+    "name": "白川 律",
+    "alias": "RITSU SHIRAKAWA",
+    "group": "学级档案",
+    "role": "超高校级的调律师",
+    "code": "NO. 03",
+    "tag": "调查中",
+    "quote": "这份证词里，有一个走调的音。",
+    "detail": "钢琴室   /   第三章",
+    "color": "#FF2084"
+  }
+}
+```
+
+| 作品与 type | group | role | code | tag | icon 位置 |
+|---|---|---|---|---|---|
+| BanG Dream! · `bangdream` | 乐队 | 乐器或分工 | 演出编号 | 舞台 | 唱片中心 |
+| 崩坏：星穹铁道 · `starrail` | 航线或阵营 | 命途 | 车票编号 | 属性 | 副券 |
+| 魔法少女的魔女审判 · `manosaba` | 审判庭 | 魔法 | 档案编号 | 印章短文 | 封印上方 |
+| 原神 · `genshin` | 地区 | 身份 | 图鉴编号 | 元素 | 下方星盘 |
+| 绝区零 · `zzz` | 阵营 | 定位 | 录像带编号 | 属性 | 底部贴纸 |
+| 鸣潮 · `wuwa` | 组织 | 职能 | 频段编号 | 属性 | 谐振仪 |
+| 弹丸论破 V3 · `danganronpa_v3` | 班级 | 才能 | 学号 | 状态 | 编号盘 |
+
+- `options` 内只要求 `appear_time`。主标题 `name` 默认采用顶层素材名，`alias` 可放英文名，`quote`、`detail` 分别是短句与辅助说明。通用文字使用思源黑体 SC Regular，缺字用中点替代，过长会缩小并截断。
+- `rating` 为 0 至 5 的整数，默认 0，控制星形或刻度数量。`color` 为 `#RRGGBB`，省略时使用各套默认色。
+- 例如 `"icon": "marks/role.png"`、`"logo": "marks/team.png"`，两项均在 `options` 内。只加载当前包内相对路径，建议透明 PNG。缺图时保留排版和几何装饰，不引用固件或其他包的徽标。顶层 `icon` 只用于素材列表。
+- `danganronpa_v3` 的姓名逐字排版，优先使用思源宋体 Heavy，缺字时逐字回退到思源黑体 SC Regular。建议把才能完整填入 `role`，例如“超高校级的调律师”。没有 `icon` 时，编号盘优先显示 `code` 末尾的一至三位数字。
+- 菜单接管前景时，入场和展示动画都暂停，返回时按原时间点恢复。中途切换干员从已显示的进度退场。
+
+### Blue Archive
+
+省略 `image` 时按字段排版。只提供姓名和出现时间即可显示。
+
+```json
+{
+  "type": "bluearchive",
+  "options": {
+    "appear_time": 500000,
+    "family_reading": "あすま",
+    "family_name": "飛鳥馬",
+    "given_name": "トキ",
+    "english_name": "ASUMA TOKI",
+    "school": "ミレニアムサイエンススクール",
+    "club": "C&C",
+    "birthday": "08.16",
+    "cv": "石川由依",
+    "color": "#72B3FC"
+  }
+}
+```
+
+| 字段 | 显示规则 |
+|---|---|
+| `family_reading`、`family_name`、`given_name` | 读音、姓、名各占一行。缺省行收起，姓和名都缺省时使用素材名称 |
+| `english_name`、`short_name` | 全名在右侧逐字竖排。简称在姓名下方，默认取全名最后一个空格后的词 |
+| `school`、`club` | 填学校和社团的实际文字。学校名用在左下角，社团名用在白色斜切标签上 |
+| `birthday`、`cv` | 生日、声优，按原文显示，空行收起 |
+| `color` | `#RRGGBB` 主题色，默认 `#72B3FC` |
+| `school_logo`、`club_logo`、`logo` | 可选的包内相对路径，分别对应校徽、社团徽标和右下作品标志。支持透明 PNG |
+
+例如，校徽可写为 `"school_logo": "badges/school.png"`。只有当前包提供的图案才会显示，固件不按学校或社团名称匹配徽标。未提供或无法解码时，校徽位置显示学校名，社团保留文字标签，右下角留空。
+
+资料卡使用思源黑体 SC Regular。缺字改用 `·`，过长文字先缩小，再按完整字符截断并加省略号。竖排全名最多显示 32 格，空格也占一格。
+
+提供非空 `image` 时使用整图模式，图里的内容优先，资料字段不参与排版。
+
+```json
+{
+  "type": "bluearchive",
+  "options": { "appear_time": 500000, "image": "overlay.png" }
+}
+```
+
+透明 PNG 与素材声明的 `screen` 同尺寸。按 360×640 基准，姓名与社团放在左上 190×264 区域，右侧 48 像素宽的区域排列竖向字母，底部 132 像素放校徽和标志。其他区域的像素也会保留。已有 `image` 包的顶层 `description` 为 `Blue Archive.`、`Blue Archive` 或以 `Blue Archive - ` 开头时会自动使用本模板。
+
+### 终末地
+
+若原画下方已有标题，可在 `options` 中设置 `"opaque_panel": true`。信息牌从首行文字开始使用不透明黑底，退场后原画完整露出。默认关闭，普通素材沿用半透明渐变。
+
+```json
+{
+  "type": "endfield",
+  "options": {
+    "appear_time": 300000,
+    "operator_name": "POLARIS",
+    "operator_code": "北辰",
+    "barcode_text": "SURVEY / 014",
+    "staff_text": "北站已就绪。",
+    "aux_text": "Field Survey Team",
+    "color": "#43DFAB",
+    "operator_class_icon": "class.png",
+    "logo": "logo.png"
+  }
+}
+```
+
+`operator_name` 是大标题，`operator_code` 是副标题，`barcode_text` 用作档案编号。台词和辅助文字分别写入 `staff_text` 和 `aux_text`。职业图标和右上标志可省略。主题色为黑色或缺省时用黄色。已有 `arknights` 包的 `top_left_rhodes` 为 `ENDFIELD TALOS-II` 或 `ENDFILED TALOS-II` 时会自动使用本模板，允许末尾有空格或制表符。
 
 ---
 

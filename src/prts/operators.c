@@ -404,6 +404,133 @@ invalid:
 }
 #endif
 
+// 已发布的素材有明确的模板标记，不能用角色名或描述里碰巧出现的游戏名匹配。
+static bool is_academy_pass(const char *desc)
+{
+    return !strcmp(desc, "Blue Archive.") || !strcmp(desc, "Blue Archive") ||
+           !strncmp(desc, "Blue Archive - ", sizeof("Blue Archive - ") - 1);
+}
+
+static bool is_talos_pass(const char *label)
+{
+    if(!label) return false;
+    // 部分素材的竖排字将 FIELD 写成了 FILED。
+    size_t n = sizeof("ENDFIELD TALOS-II") - 1;
+    return (!strncmp(label, "ENDFIELD TALOS-II", n) || !strncmp(label, "ENDFILED TALOS-II", n)) &&
+           !label[n + strspn(label + n, " \t")];
+}
+
+static void profile_text(char *out, size_t cap, const char *text)
+{
+    if(!text) return;
+    text += strspn(text, " \t\r\n");
+    size_t n = strlen(text);
+    if(n >= cap){
+        n = cap - 1;
+        while(n && ((unsigned char)text[n] & 0xc0) == 0x80) --n;
+    }
+    while(n && isspace((unsigned char)text[n-1])) --n;
+    memcpy(out, text, n);
+    out[n] = 0;
+}
+
+static int parse_pass_images(prts_t *prts, const char *path, cJSON *opt, olopinfo_params_t *p,
+                             const char *const *keys, int count)
+{
+    for(int i = 0; i < count; ++i){
+        const char *file = json_get_string(opt, keys[i]);
+        if(!file || !*file) continue;
+        if(!p->elements){
+            p->elements = calloc(count, sizeof(*p->elements));
+            if(!p->elements) return -1;
+            p->element_count = count;
+            for(int j = 0; j < count; ++j){
+                overlay_opinfo_element_init(&p->elements[j]);
+                p->elements[j].type = OPINFO_EL_IMAGE;
+            }
+        }
+        olopinfo_element_t *el = &p->elements[i];
+        validate_optional_image_path(prts, path, "通行证图标路径无效，忽略该图", file,
+                                     el->image_path, sizeof(el->image_path));
+    }
+    return 0;
+}
+
+static opinfo_type_t profile_type(const char *token)
+{
+    static const struct { const char *token; opinfo_type_t type; } types[] = {
+        {"bangdream", OPINFO_TYPE_BANGDREAM},
+        {"starrail", OPINFO_TYPE_STARRAIL},
+        {"manosaba", OPINFO_TYPE_MANOSABA},
+        {"genshin", OPINFO_TYPE_GENSHIN},
+        {"zzz", OPINFO_TYPE_ZZZ},
+        {"wuwa", OPINFO_TYPE_WUWA},
+        {"danganronpa_v3", OPINFO_TYPE_DANGANRONPA},
+    };
+    for(size_t i = 0; i < sizeof(types)/sizeof(types[0]); ++i)
+        if(!strcmp(token, types[i].token)) return types[i].type;
+    return OPINFO_TYPE_NONE;
+}
+
+static int parse_profile(prts_t *prts, const char *path, cJSON *opt, const char *name, olopinfo_params_t *p)
+{
+    if(!cJSON_IsObject(opt) || (p->appear_time = json_get_int(opt, "appear_time", 0)) <= 0){
+        parse_log_file(prts->parse_log_f, path, "通行证需要正数 overlay.options.appear_time", PARSE_LOG_ERROR);
+        return -1;
+    }
+    pass_profile_t *a = calloc(1, sizeof(*a));
+    if(!a) return -1;
+    p->profile = a;
+#define PASS_FIELD(key) profile_text(a->key, sizeof(a->key), json_get_string(opt, #key))
+    PASS_FIELD(name);
+    PASS_FIELD(alias);
+    PASS_FIELD(group);
+    PASS_FIELD(role);
+    PASS_FIELD(tag);
+    PASS_FIELD(code);
+    PASS_FIELD(quote);
+    PASS_FIELD(detail);
+#undef PASS_FIELD
+    if(!a->name[0]) profile_text(a->name, sizeof(a->name), name);
+    a->rating = json_get_int(opt, "rating", 0);
+    if(a->rating < 0 || a->rating > 5) a->rating = 0;
+    const char *color = json_get_string(opt, "color");
+    if(is_hex_color_6(color)) p->color = parse_rgbff(color);
+    static const char *keys[PASS_IMAGE_COUNT] = {[PASS_ICON]="icon", [PASS_LOGO]="logo"};
+    return parse_pass_images(prts,path,opt,p,keys,PASS_IMAGE_COUNT);
+}
+
+static int parse_academy(prts_t *prts, const char *path, cJSON *opt, const char *name, olopinfo_params_t *p)
+{
+    academy_profile_t *a = calloc(1, sizeof(*a));
+    if(!a) return -1;
+    p->academy = a;
+#define PROFILE_FIELD(key) profile_text(a->key, sizeof(a->key), json_get_string(opt, #key))
+    PROFILE_FIELD(family_name);
+    PROFILE_FIELD(family_reading);
+    PROFILE_FIELD(given_name);
+    PROFILE_FIELD(english_name);
+    PROFILE_FIELD(short_name);
+    PROFILE_FIELD(school);
+    PROFILE_FIELD(club);
+    PROFILE_FIELD(birthday);
+    PROFILE_FIELD(cv);
+#undef PROFILE_FIELD
+    if(!a->given_name[0] && !a->family_name[0])
+        profile_text(a->given_name, sizeof(a->given_name), name);
+    if(!a->short_name[0]){
+        const char *last = strrchr(a->english_name, ' ');
+        profile_text(a->short_name, sizeof(a->short_name), last ? last+1 : a->english_name);
+    }
+    const char *color = json_get_string(opt, "color");
+    p->color = is_hex_color_6(color) ? parse_rgbff(color) : 0xff72b3fc;
+
+    static const char *keys[ACADEMY_LOGO_COUNT] = {
+        [ACADEMY_SCHOOL_LOGO] = "school_logo", [ACADEMY_CLUB_LOGO] = "club_logo", [ACADEMY_LOGO] = "logo"
+    };
+    return parse_pass_images(prts,path,opt,p,keys,ACADEMY_LOGO_COUNT);
+}
+
 static int operator_from_config(prts_t *prts, prts_operator_entry_t *operator, const char *path,
                                 prts_source_t source, int index, cJSON *json)
 {
@@ -551,17 +678,24 @@ static int operator_from_config(prts_t *prts, prts_operator_entry_t *operator, c
         const char *ov_type = json_get_string(overlay, "type");
         cJSON *opt = cJSON_GetObjectItem(overlay, "options");
 
-        if (!ov_type) {
+        opinfo_type_t profile = ov_type ? profile_type(ov_type) : OPINFO_TYPE_NONE;
+        if(profile != OPINFO_TYPE_NONE){
+            operator->opinfo_params.type = profile;
+            if(parse_profile(prts, path, opt, name, &operator->opinfo_params)) return -1;
+        } else if (!ov_type) {
             // 缺 type 时按 none 处理
             operator->opinfo_params.type = OPINFO_TYPE_NONE;
         } else if (strcmp(ov_type, "none") == 0) {
             operator->opinfo_params.type = OPINFO_TYPE_NONE;
-        } else if (strcmp(ov_type, "arknights") == 0) {
-            operator->opinfo_params.type = OPINFO_TYPE_ARKNIGHTS;
+        } else if (strcmp(ov_type, "arknights") == 0 || strcmp(ov_type, "endfield") == 0) {
             if (!opt || !cJSON_IsObject(opt)) {
-                parse_log_file(prts->parse_log_f, (char *)path, "overlay.type=arknights 但 options 不存在", PARSE_LOG_ERROR);
+                parse_log_file(prts->parse_log_f, (char *)path, "通行证 overlay.options 不存在", PARSE_LOG_ERROR);
                 return -1;
             }
+            const char *rhodes = json_get_string(opt, "top_left_rhodes");
+            bool endfield = !strcmp(ov_type, "endfield") || is_talos_pass(rhodes);
+            operator->opinfo_params.type = endfield ? OPINFO_TYPE_ENDFIELD : OPINFO_TYPE_ARKNIGHTS;
+            operator->opinfo_params.opaque_panel = endfield && json_get_bool(opt, "opaque_panel", false);
             // appear_time
             int appear_time = json_get_int(opt, "appear_time", 0);
             if (appear_time <= 0) {
@@ -577,11 +711,14 @@ static int operator_from_config(prts_t *prts, prts_operator_entry_t *operator, c
             const char *stf = json_get_string(opt, "staff_text");
 
             safe_strcpy(operator->opinfo_params.operator_name, sizeof(operator->opinfo_params.operator_name), (opn && opn[0]) ? opn : "OPERATOR");
-            safe_strcpy(operator->opinfo_params.operator_code, sizeof(operator->opinfo_params.operator_code), (opc && opc[0]) ? opc : "ARKNIGHT - UNK0");
-            safe_strcpy(operator->opinfo_params.barcode_text, sizeof(operator->opinfo_params.barcode_text), (bct && bct[0]) ? bct : "OPERATOR - ARKNIGHTS");
+            safe_strcpy(operator->opinfo_params.operator_code, sizeof(operator->opinfo_params.operator_code),
+                        (opc && opc[0]) ? opc : (endfield ? operator->operator_name : "ARKNIGHT - UNK0"));
+            safe_strcpy(operator->opinfo_params.barcode_text, sizeof(operator->opinfo_params.barcode_text),
+                        (bct && bct[0]) ? bct : (endfield ? "" : "OPERATOR - ARKNIGHTS"));
             safe_strcpy(operator->opinfo_params.aux_text, sizeof(operator->opinfo_params.aux_text),
-                        (aux && aux[0]) ? aux : "Operator of Rhodes Island\nUndefined/Rhodes Island\n Hypergryph");
-            safe_strcpy(operator->opinfo_params.staff_text, sizeof(operator->opinfo_params.staff_text), (stf && stf[0]) ? stf : "STAFF");
+                        (aux && aux[0]) ? aux : (endfield ? "Operator of Talos-II" : "Operator of Rhodes Island\nUndefined/Rhodes Island\n Hypergryph"));
+            safe_strcpy(operator->opinfo_params.staff_text, sizeof(operator->opinfo_params.staff_text),
+                        (stf && stf[0]) ? stf : (endfield ? "" : "STAFF"));
 
             const char *color = json_get_string(opt, "color");
             operator->opinfo_params.color = (color && is_hex_color_6(color)) ? parse_rgbff(color) : 0xFF000000u;
@@ -591,7 +728,6 @@ static int operator_from_config(prts_t *prts, prts_operator_entry_t *operator, c
             const char *cls = json_get_string(opt, "operator_class_icon");
             validate_optional_image_path(prts, path, "overlay.options.operator_class_icon 校验失败，按不存在处理", cls, operator->opinfo_params.class_path, sizeof(operator->opinfo_params.class_path));
 
-            const char *rhodes = json_get_string(opt, "top_left_rhodes");
             safe_strcpy(operator->opinfo_params.rhodes_text, sizeof(operator->opinfo_params.rhodes_text),
                         (rhodes && rhodes[0]) ? rhodes : "");
 
@@ -648,12 +784,13 @@ static int operator_from_config(prts_t *prts, prts_operator_entry_t *operator, c
             operator->opinfo_params.elements = els;
             operator->opinfo_params.element_count = count;
 
-        } else if (strcmp(ov_type, "image") == 0) {
-            operator->opinfo_params.type = OPINFO_TYPE_IMAGE;
+        } else if (strcmp(ov_type, "image") == 0 || strcmp(ov_type, "bluearchive") == 0) {
             if (!opt || !cJSON_IsObject(opt)) {
                 parse_log_file(prts->parse_log_f, (char *)path, "overlay.type=image 但 options 不存在", PARSE_LOG_ERROR);
                 return -1;
             }
+            bool blue = !strcmp(ov_type, "bluearchive") || is_academy_pass(desc);
+            operator->opinfo_params.type = blue ? OPINFO_TYPE_BLUEARCHIVE : OPINFO_TYPE_IMAGE;
             int appear_time = json_get_int(opt, "appear_time", 0);
             if (appear_time <= 0) {
                 parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.appear_time<=0", PARSE_LOG_ERROR);
@@ -661,18 +798,22 @@ static int operator_from_config(prts_t *prts, prts_operator_entry_t *operator, c
             }
             operator->opinfo_params.appear_time = appear_time;
             operator->opinfo_params.duration = json_get_int(opt, "duration", 0);
-            if (operator->opinfo_params.duration <= 0) {
+            if (!blue && operator->opinfo_params.duration <= 0) {
                 parse_log_file(prts->parse_log_f, (char *)path, "overlay.options.duration<=0", PARSE_LOG_ERROR);
                 return -1;
             }
 
             const char *img = json_get_string(opt, "image");
-            validate_optional_image_path(prts, path, "overlay.options.image 校验失败，按不存在处理", img, operator->opinfo_params.image_path, sizeof(operator->opinfo_params.image_path));
-
-            // 翻译成单个静态 image 元素
-            if (overlay_opinfo_build_image_elements(&operator->opinfo_params) != 0) {
-                parse_log_file(prts->parse_log_f, (char *)path, "image 元素列表构建失败", PARSE_LOG_ERROR);
-                return -1;
+            if(!strcmp(ov_type, "bluearchive") && (!img || !*img)){
+                if(parse_academy(prts, path, opt, name, &operator->opinfo_params)) return -1;
+            }else{
+                validate_optional_image_path(prts, path, "overlay.options.image 校验失败，按不存在处理", img,
+                                             operator->opinfo_params.image_path, sizeof(operator->opinfo_params.image_path));
+                if(blue && !operator->opinfo_params.image_path[0]) return -1;
+                if(overlay_opinfo_build_image_elements(&operator->opinfo_params) != 0){
+                    parse_log_file(prts->parse_log_f, (char *)path, "image 元素列表构建失败", PARSE_LOG_ERROR);
+                    return -1;
+                }
             }
         } else {
             parse_log_file(prts->parse_log_f, (char *)path, "overlay.type 不合法", PARSE_LOG_ERROR);

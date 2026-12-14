@@ -211,6 +211,51 @@ static void check_arknights(void)
     assert(leave_menu());
 }
 
+static uint8_t idle_snapshot[OVERLAY_BUF_BYTES];
+
+static void check_idle_snapshot(void)
+{
+    assert(!memcmp(idle_snapshot, scanout, sizeof(scanout)));
+}
+
+static void check_display_timer(prts_timer_t *timers)
+{
+    olopinfo_element_t image = {.type = OPINFO_EL_IMAGE, .image_w=1, .image_h=1};
+    image.image_addr = calloc(1,sizeof(uint32_t));
+    assert(image.image_addr);
+    olopinfo_params_t p = {.type=OPINFO_TYPE_BLUEARCHIVE,.element_count=1,.elements=&image};
+    overlay_opinfo_show(&overlay, &p);
+    assert(!image.image_addr);
+    prts_timer_handle_t entry = overlay.overlay_timer_handle;
+    assert(entry);
+    usleep(OPINFO_PASS_DURATION_US + 480000);
+    assert(overlay_ui_acquire(&overlay));
+    assert(overlay.overlay_timer_handle == entry);
+    pthread_mutex_lock(&timers->mtx);
+    int active = 0;
+    for(int i = 1; i <= PRTS_TIMER_MAX; ++i){
+        const prts_timer_slot_t *slot = &timers->slots[i];
+        if(!slot->active || slot->userdata != &overlay) continue;
+        assert(slot->interval_us == 1000000 / 30);
+        ++active;
+    }
+    pthread_mutex_unlock(&timers->mtx);
+    assert(active == 1);
+    memcpy(idle_snapshot, scanout, sizeof(scanout));
+    assert(memchr(idle_snapshot, C8PAL_IDX_WHITE, sizeof(idle_snapshot)));
+    enter_menu();
+    usleep(150000);
+    observe(check_idle_snapshot);
+    assert(leave_menu());
+    check_reveal();
+    assert(overlay_opinfo_start_exit(&overlay));
+    pthread_mutex_lock(&overlay.foreground_lock);
+    assert(overlay.overlay_timer_handle == entry);
+    pthread_mutex_unlock(&overlay.foreground_lock);
+    overlay_opinfo_finish_exit(&overlay);
+    assert(!overlay.overlay_timer_handle && !overlay.overlay_used);
+}
+
 static void middle_callback(void *stage, bool last)
 {
     assert(atomic_fetch_add((atomic_int *)stage, 1) == 0);
@@ -401,6 +446,7 @@ int main(int argc, char **argv)
         check_transition(transitions[i], true);
     }
     check_arknights();
+    check_display_timer(&timers);
     check_spine(argv[1], true);
     check_spine(argv[1], false);
     prts_timer_destroy(&timers);

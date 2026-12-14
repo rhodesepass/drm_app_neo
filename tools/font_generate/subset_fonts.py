@@ -100,6 +100,17 @@ CJK_LITERAL_RE = re.compile(
 )
 
 
+def collect_student_chars():
+    # 桌面独立构建也保留设备 body_jp.txt 的 JIS X 0208 第一水准汉字和姓名异体字。
+    chars = set(map(ord, "髙﨑凜眞櫻澤"))
+    for row in range(16, 48):
+        for cell in range(1, 95):
+            ch = bytes((0xa0 + row, 0xa0 + cell)).decode("euc_jp", "ignore")
+            if ch:
+                chars.add(ord(ch))
+    return chars
+
+
 def collect_source_literals(src_dir):
     """扫 .c/.h 里出现的中日文/全角字面量 —— UI 静态文案必须能渲染，通用字表大概率
     已覆盖，这一步是零成本的保险。"""
@@ -208,6 +219,8 @@ def main():
             shutil.copyfile(src, dst)
         elif kind == "icon":
             do_subset(src, dst, icons, drop_layout=True)
+        elif name == "SourceHanSansSC-Regular.otf":
+            do_subset(src, dst, cjk | collect_student_chars(), drop_layout=True)
         else:
             do_subset(src, dst, cjk, drop_layout=True)
         print(f"  {name:38s} {before:>8s} -> {fmt_size(dst):>8s}")

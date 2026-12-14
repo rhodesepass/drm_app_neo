@@ -69,10 +69,17 @@ overlay 层用于在 VIDEO 之上 UI之下绘制“过渡动画（transition）�
 
 ### 3) OpInfo（干员信息效果）
 
-opinfo 有两个绘制后端（都在 `src/overlay/opinfo.c`）：
+通行证和元素引擎在 `src/overlay/opinfo.c` 共享前景调度。
 
-- `arknights` → `show_arknights` 准备竖排装饰和条码，`ark_draw` 按单调时钟绘制 3 秒扫描入场。
-  边栏增量展开，信息区先在局部画布上合成扫光、标志和文字。结束后只更新右上角箭头。
+- 内置通行证由 `show_pass` 准备模板，`pass_draw` 按单调时钟绘制 3 秒入场。
+  `arknights` 在局部画布合成条码、扫光、标志和文字，入场结束后只更新右上角箭头。
+  [pass_cards.c](../src/overlay/pass_cards.c) 为其他九套模板预绘一份完成帧，在局部画布上按区展开。
+  七套共用资料模板通过 [pass_theme.h](../src/overlay/pass_theme.h) 提供颜色表、排版和动画函数。
+  `prepare` 读取资料与包内图片，`draw` 仅使用缓存与时间。入场进度在退场时冻结，
+  `exit_ms` 从 0 增至 500。每个局部画布面积不超过 66000 个逻辑像素，互不重叠。
+  入场、展示、退场共用一个 30 Hz 定时器，周期为 33333 微秒。绘制超时时 `overlay_worker_schedule_latest` 合并同一动画的唤醒，下一帧按单调时钟取样。
+  展示态用 `idle_ms` 取样，按 120 秒取模，动画周期应整除该时长。帧间只重绘装饰区域，首次进展示态和菜单返回时恢复完整底图。
+  [V3](../src/overlay/pass_verdict.c) 的单字、才能条、编号和资料标签使用独立缓存，随完成帧一次分配、一起释放。退场不读取素材包内的原图。
   菜单归还前景时按暂停时间重建同一帧，再继续计时。
   切换干员时，`overlay_opinfo_start_exit` 解除旧素材引用，worker 在原有 500 ms 窗口内擦除可见内容。
   菜单接管后立即放弃擦除。下一次转场前用 `overlay_opinfo_finish_exit` 收尾，防止迟到的绘制覆盖新前景。
@@ -245,4 +252,4 @@ cd build && ./app_pc_360
 
 [opinfo.c](../src/overlay/opinfo.c) 的元素引擎（`engine_compose` / `el_advance` / `el_draw`）
 是"需要 worker 的效果"的完整参考实现；同文件里 arknights 的专用实现
-（`arknights_overlay_worker` 一族）是手写单效果 worker 的参考。
+（`pass_worker`）是内置通行证动画的调度入口。

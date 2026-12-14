@@ -40,6 +40,7 @@
 #endif
 #ifndef _WIN32
 #include <sys/statvfs.h>
+#include <sys/utsname.h>
 #endif
 #if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
 #include "utils/cJSON.h"
@@ -495,6 +496,18 @@ static void read_os(char *out, size_t size)
     fclose(fp);
 }
 
+static void read_kernel(char *out, size_t size)
+{
+#ifndef _WIN32
+    struct utsname name;
+    if (uname(&name) == 0 && name.release[0])
+        safe_strcpy(out, size, name.release);
+#else
+    (void)out;
+    (void)size;
+#endif
+}
+
 void ui_backend_device_read(ui_device_info_t *info)
 {
     const size_t size = sizeof(info->value[0]);
@@ -545,6 +558,7 @@ void ui_backend_device_read(ui_device_info_t *info)
     safe_strcpy(info->value[UI_DEVICE_BUILD], size, COMPILE_TIME);
     read_memory(info->value[UI_DEVICE_MEMORY], size);
     read_os(info->value[UI_DEVICE_OS], size);
+    read_kernel(info->value[UI_DEVICE_KERNEL], size);
 #if !EPASS_PLATFORM_F1C && defined(__riscv)
     epass_read_chip(info->value[UI_DEVICE_CHIP], size);
     FILE *signature = fopen("/proc/device-tree/chosen/srgn,touch-signature", "rb");
