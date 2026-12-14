@@ -28,6 +28,12 @@ typedef enum {
     SCREEN_FIDO,
     SCREEN_MAINTAIN,
     SCREEN_CLOCK,
+    SCREEN_BLUETOOTH,
+    SCREEN_STREETPASS,
+    SCREEN_PACKAGES,
+#ifdef EPASS_RADIO
+    SCREEN_WIFI,
+#endif
     SCREEN_COUNT
 } screen_id_t;
 

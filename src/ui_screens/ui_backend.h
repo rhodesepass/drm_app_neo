@@ -9,6 +9,7 @@
 //
 #include <stdint.h>
 #include <stdbool.h>
+#include "utils/uuid.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,10 +30,13 @@ void    ui_backend_brightness_apply(int32_t value);
 
 typedef enum {
     UI_DEVICE_BMC, UI_DEVICE_POWER, UI_DEVICE_CHARGE, UI_DEVICE_VOLTAGE,
+#if !EPASS_PLATFORM_F1C
+    UI_DEVICE_RUNTIME,
+#endif
     UI_DEVICE_VERSION, UI_DEVICE_CRC, UI_DEVICE_BUILD, UI_DEVICE_MEMORY,
     UI_DEVICE_OS, UI_DEVICE_MODEL,
 #if !EPASS_PLATFORM_F1C
-    UI_DEVICE_CHIP,
+    UI_DEVICE_CHIP, UI_DEVICE_TOUCH_CHIP, UI_DEVICE_TOUCH_UID,
 #endif
     UI_DEVICE_BOOT, UI_DEVICE_FIELD_COUNT
 } ui_device_field_t;
@@ -76,6 +80,8 @@ typedef struct {
     char logo_path[128];
     bool        sd;        // 来自 SD 卡
     const char *res;       // 分辨率角标文字 "360"/"480"/"720"，NULL 不显示
+    uuid_t uuid;
+    bool deletable;
 } ui_op_entry_t;
 int  ui_backend_oplist_count(void);
 bool ui_backend_oplist_get(int idx, ui_op_entry_t *out);
@@ -89,13 +95,12 @@ void ui_backend_oplist_refresh(void);
 void ui_backend_playback_hold(void);
 // 允许下一次素材重载解开挂起。本身不开播。
 void ui_backend_playback_resume(void);
-// 排序：把 from 处干员移动到 to 处 (设备=prts_move_operator，仅改内存，即时生效)。
-void ui_backend_oplist_move(int from, int to);
-// 排序结束时把当前顺序落盘 (设备=prts_order_save)。
-void ui_backend_oplist_save_order(void);
 
 // ---- 应用列表 ----
 typedef enum { UI_APP_FG, UI_APP_BG, UI_APP_STOPPED } ui_app_state_t;
+typedef enum {
+    UI_APP_AUTOSTART_UNAVAILABLE, UI_APP_AUTOSTART_OFF, UI_APP_AUTOSTART_ON,
+} ui_app_autostart_t;
 typedef struct {
     const char    *name;
     const char    *desc;
@@ -103,15 +108,23 @@ typedef struct {
     const char    *version;
     const char    *kind;
     ui_app_state_t state;
+    ui_app_autostart_t autostart;
     bool           sd;
     bool           extension_only;
+    uuid_t         uuid;
+    bool           deletable;
 } ui_app_entry_t;
 int  ui_backend_applist_count(void);
 bool ui_backend_applist_get(int idx, ui_app_entry_t *out);
 // 选中应用 (设备=按 type 启动/切后台/告警)。调用方随后切到 spinner。
 bool ui_backend_applist_select(int idx);
+bool ui_backend_applist_set_autostart(int idx, const uuid_t *uuid, bool enabled);
 // 从磁盘重扫应用列表。必须在 LVGL 线程调用(列表由本线程读取)。
 void ui_backend_reload_applist(void);
+
+bool ui_backend_catalog_move(bool applications, int from, int to, const uuid_t *uuid, bool sd);
+void ui_backend_catalog_save_order(bool applications);
+bool ui_backend_catalog_delete(bool applications, int index, const uuid_t *uuid, bool sd);
 
 // ---- 日志查看 ----
 // 是否有 APP 关联了 ".log"，有才值得问用户"要不要看日志"。

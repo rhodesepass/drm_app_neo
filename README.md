@@ -71,7 +71,7 @@ Linux PC 构建可用 `cmake --build build_pc --target bench_menu` 生成无显�
 
 D1s 播放器在 UI 线程内执行 LVGL 软件绘制。离线基准默认走同一路径。
 用 `build_pc/bench_menu 0 16 threaded` 可以在同一二进制上比较独立 swdraw 线程的耗时。
-设备端的 `app_360`、`app_720` 使用 Buildroot 一起构建的 `liblvgl.so.9`。
+D1s 设备端只构建 `app_720`，与 `res/` 一起作为 `epass-drm-app` 发行。F1C 保留两档分辨率。设备程序使用 Buildroot 一起构建的 `liblvgl.so.9`。
 
 要单测 ARGB→C8，可在 PC 记录两套主题的真实 LVGL 分块，再将同一回放交给 PC 或 D1s 的 `bench_c8`。
 

@@ -1,6 +1,7 @@
 #include "screen_oplist.h"
 #include "screen_catalog.h"
 #include "screen_common.h"
+#include "dialog_controls.h"
 #include "ui_screens/handoff.h"
 #include "ui_screens/screen_manager.h"
 #include "ui_screens/ui_backend.h"
@@ -20,30 +21,49 @@ typedef struct {
     lv_obj_t *row, *icon, *name, *mark;
 } catalog_slot_t;
 
+typedef enum {
+    CHOICE_MOVE, CHOICE_DELETE, CHOICE_AUTOSTART, CHOICE_CANCEL, CHOICE_CONFIRM_DELETE,
+} catalog_action_t;
+
+typedef struct {
+    hf_menu_item_t item;
+    catalog_action_t action;
+    bool enabled;
+} catalog_choice_t;
+
 typedef struct {
     bool applications, selection_pending;
+    bool reordering, order_changed;
+    bool target_sd;
+    uuid_t target_uuid;
     int selected, first, visible, count, playing;
     int states[MAX_SLOTS];
     uint32_t last_poll;
     catalog_slot_t slots[MAX_SLOTS];
     lv_obj_t *track, *icon, *title, *desc, *meta, *counter;
+    lv_obj_t *root, *dialog;
+    catalog_choice_t choices[4];
+    int choice, choice_count;
+    const char *notice;
 } catalog_t;
 
 static catalog_t operators, apps;
 static int remembered[2] = { -1, 0 };
-static bool reordering, order_changed;
 
-static void finish_reorder(void)
+static void finish_reorder(catalog_t *s)
 {
-    if (order_changed) ui_backend_oplist_save_order();
-    reordering = false;
-    order_changed = false;
+    if (s->order_changed) ui_backend_catalog_save_order(s->applications);
+    s->reordering = false;
+    s->order_changed = false;
 }
 
 typedef struct {
     const char *name, *desc, *icon, *format, *version, *kind;
     bool sd, extension_only;
+    uuid_t uuid;
+    bool deletable;
     ui_app_state_t state;
+    ui_app_autostart_t autostart;
     ui_op_entry_t op;
 } entry_t;
 
@@ -54,7 +74,7 @@ static bool get_entry(bool applications, int index, entry_t *entry)
         if (!ui_backend_applist_get(index, &e)) return false;
         *entry = (entry_t){.name=e.name, .desc=e.desc, .icon=e.logo_path, .version=e.version,
                           .kind=e.kind, .sd=e.sd, .extension_only=e.extension_only,
-                          .state=e.state};
+                          .state=e.state, .uuid=e.uuid, .deletable=e.deletable, .autostart=e.autostart};
     } else {
         if (!ui_backend_oplist_get(index, &entry->op)) return false;
         entry->name = entry->op.name;
@@ -64,6 +84,9 @@ static bool get_entry(bool applications, int index, entry_t *entry)
         entry->sd = entry->op.sd;
         entry->extension_only = false;
         entry->state = UI_APP_STOPPED;
+        entry->autostart = UI_APP_AUTOSTART_UNAVAILABLE;
+        entry->uuid = entry->op.uuid;
+        entry->deletable = entry->op.deletable;
     }
     return true;
 }
@@ -118,7 +141,7 @@ static void refresh(catalog_t *s, bool animate)
 {
     int count_available = s->applications ? ui_backend_applist_count() : ui_backend_oplist_count();
     if (count_available < 0) return;
-    if (!s->applications && reordering && count_available != s->count) finish_reorder();
+    if (s->reordering && count_available != s->count) finish_reorder(s);
     s->selection_pending = false;
     s->count = count_available;
     s->playing = s->applications ? -1 : ui_backend_oplist_current();
@@ -172,9 +195,8 @@ static void refresh(catalog_t *s, bool animate)
             lv_obj_set_state(slot->name, LV_STATE_CHECKED, selected);
             lv_obj_set_state(slot->icon, ROW_STATE_EXT_ONLY, ext_only);
             lv_obj_set_state(slot->icon, LV_STATE_CHECKED, selected);
-        } else {
-            lv_obj_set_state(slot->row, LV_STATE_EDITED, reordering && selected);
         }
+        lv_obj_set_state(slot->row, LV_STATE_EDITED, s->reordering && selected);
         s->states[i] = s->applications ? ((int)ep->state | (ext_only ? 0x100 : 0)) : (int)ep->state;
         bool marked = s->applications ? ep->state == UI_APP_BG : s->playing == idx;
         int name_width = marked ? (s->applications ? 104 : 146) : 150;
@@ -212,11 +234,12 @@ static void refresh(catalog_t *s, bool animate)
     set_icon(s->icon, selected_entry.icon);
     set_text(s->title, selected_entry.name);
     hf_center_label(s->title, 66, 34);
-    set_text(s->desc, !s->applications && reordering
-             ? "排序中：上下滑动移动干员，轻触或长按保存。" : selected_entry.desc);
+    set_text(s->desc, s->notice ? s->notice :
+             s->reordering ? "排序中：上下滑动移动，轻触或长按保存。" : selected_entry.desc);
     if (s->applications)
-        snprintf(meta, sizeof(meta), "版本 %s   %s · %s   %s", selected_entry.version, selected_entry.kind,
-                 selected_entry.state == UI_APP_BG ? "运行中" : "未运行", selected_entry.sd ? "SD 卡" : "NAND");
+        snprintf(meta, sizeof(meta), "版本 %s   %s · %s   %s%s", selected_entry.version, selected_entry.kind,
+                 selected_entry.state == UI_APP_BG ? "运行中" : "未运行", selected_entry.sd ? "SD 卡" : "NAND",
+                 selected_entry.autostart == UI_APP_AUTOSTART_ON ? " · 自启动" : "");
     else
         snprintf(meta, sizeof(meta), "%s   %s", selected_entry.format ? selected_entry.format : "未知分辨率",
                  selected_entry.sd ? "SD 卡" : "NAND");
@@ -230,19 +253,30 @@ static void loaded(lv_event_t *event)
     refresh(s, false);
 }
 
-static void oplist_unloading(lv_event_t *event)
+static void close_dialog(catalog_t *s)
 {
-    (void)event;
-    finish_reorder();
+    if (!s->dialog) return;
+    lv_obj_delete(s->dialog);
+    s->dialog = NULL;
+}
+
+static void unloading(lv_event_t *event)
+{
+    catalog_t *s = lv_event_get_user_data(event);
+    if (lv_event_get_target_obj(event) != s->root) return;
+    close_dialog(s);
+    finish_reorder(s);
+    s->notice = NULL;
 }
 
 lv_obj_t *catalog_create(bool applications)
 {
     catalog_t *s = applications ? &apps : &operators;
+    finish_reorder(s);
     *s = (catalog_t){.applications=applications, .visible=applications ? APP_ROWS : OPERATOR_ROWS,
                      .selected=remembered[applications]};
     if (s->selected < 0) s->selected = ui_backend_oplist_current();
-    lv_obj_t *root = ui_screen_root_bare();
+    lv_obj_t *root = s->root = ui_screen_root_bare();
     lv_obj_t *window = lv_obj_create(root);
     lv_obj_remove_style_all(window);
     lv_obj_remove_flag(window, LV_OBJ_FLAG_SCROLLABLE);
@@ -260,6 +294,9 @@ lv_obj_t *catalog_create(bool applications)
         slot->name = hf_label(slot->row, 54, 0, 150, UI_FONT_BODY, "");
         lv_obj_set_height(slot->name, S(32));
         lv_label_set_long_mode(slot->name, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_outline_color(slot->row, hf_color(UI_C_WARNING), LV_STATE_CHECKED | LV_STATE_EDITED);
+        lv_obj_set_style_outline_width(slot->row, S(4), LV_STATE_CHECKED | LV_STATE_EDITED);
+        lv_obj_set_style_outline_pad(slot->row, -S(4), LV_STATE_CHECKED | LV_STATE_EDITED);
         if (applications) {
             lv_color_t muted = hf_color(UI_C_MUTED);
             lv_color_t ext_bg = lv_color_mix(muted, hf_color(UI_C_SURFACE), ui_theme_is_dark() ? 48 : 64);
@@ -282,9 +319,6 @@ lv_obj_t *catalog_create(bool applications)
             hf_center_label(slot->mark, 166, ROW_HEIGHT / 2);
         } else {
             slot->mark = hf_corner_icon(slot->row, LV_SYMBOL_PLAY);
-            lv_obj_set_style_outline_color(slot->row, hf_color(UI_C_WARNING), LV_STATE_CHECKED | LV_STATE_EDITED);
-            lv_obj_set_style_outline_width(slot->row, S(4), LV_STATE_CHECKED | LV_STATE_EDITED);
-            lv_obj_set_style_outline_pad(slot->row, -S(4), LV_STATE_CHECKED | LV_STATE_EDITED);
         }
     }
     lv_obj_t *brief = hf_panel(root, 12, 452, 336, 168, ui_theme_is_dark() ? 225 : 245);
@@ -301,15 +335,161 @@ lv_obj_t *catalog_create(bool applications)
     s->counter = hf_label(brief, 252, 135, 66, UI_FONT_META, "");
     lv_obj_set_style_text_align(s->counter, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_add_event_cb(root, loaded, LV_EVENT_SCREEN_LOAD_START, s);
-    if (!applications) lv_obj_add_event_cb(root, oplist_unloading, LV_EVENT_SCREEN_UNLOAD_START, NULL);
+    lv_obj_add_event_cb(root, unloading, LV_EVENT_SCREEN_UNLOAD_START, s);
     return root;
+}
+
+static int catalog_count(const catalog_t *s)
+{
+    return s->applications ? ui_backend_applist_count() : ui_backend_oplist_count();
+}
+
+static bool can_move_to(const catalog_t *s, const entry_t *entry, int index)
+{
+    if (index < 0 || index >= s->count) return false;
+    if (!s->applications) return true;
+    entry_t other;
+    return get_entry(true, index, &other) && other.extension_only == entry->extension_only;
+}
+
+static bool selected_target(catalog_t *s, entry_t *entry)
+{
+    return get_entry(s->applications, s->selected, entry) &&
+           entry->sd == s->target_sd &&
+           !memcmp(&entry->uuid, &s->target_uuid, sizeof(entry->uuid));
+}
+
+static void show_dialog(catalog_t *s, const entry_t *entry, bool confirm);
+
+static void choose_action(catalog_t *s, int choice)
+{
+    const catalog_choice_t *option = &s->choices[choice];
+    if (!option->enabled) return;
+    if (option->action == CHOICE_CANCEL) {
+        close_dialog(s);
+        return;
+    }
+    entry_t entry;
+    if (!selected_target(s, &entry)) {
+        close_dialog(s);
+        s->notice = "条目已变化，请重新选择。";
+    } else if (option->action == CHOICE_DELETE) {
+        show_dialog(s, &entry, true);
+        return;
+    } else {
+        close_dialog(s);
+        switch (option->action) {
+        case CHOICE_MOVE:
+            s->reordering = true;
+            break;
+        case CHOICE_CONFIRM_DELETE:
+            s->notice = entry.deletable &&
+                ui_backend_catalog_delete(s->applications, s->selected, &s->target_uuid, s->target_sd)
+                ? NULL : "无法删除，请检查条目状态。";
+            break;
+        case CHOICE_AUTOSTART: {
+            bool enable = entry.autostart == UI_APP_AUTOSTART_OFF;
+            bool ok = entry.autostart != UI_APP_AUTOSTART_UNAVAILABLE &&
+                ui_backend_applist_set_autostart(s->selected, &s->target_uuid, enable);
+            s->notice = !ok ? "无法保存开机自启动设置。" :
+                enable ? "已设为开机自启动。" : "已取消开机自启动。";
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    s->selection_pending = true;
+}
+
+static void choice_clicked(lv_event_t *event)
+{
+    catalog_t *s = lv_event_get_user_data(event);
+    lv_obj_t *row = lv_event_get_target_obj(event);
+    for (int i = 0; i < s->choice_count; ++i)
+        if (row == s->choices[i].item.row) {
+            choose_action(s, i);
+            return;
+        }
+}
+
+static void focus_choice(catalog_t *s, int choice)
+{
+    hf_menu_item_select(&s->choices[s->choice].item, false);
+    s->choice = choice;
+    hf_menu_item_select(&s->choices[choice].item, true);
+}
+
+static void show_dialog(catalog_t *s, const entry_t *entry, bool confirm)
+{
+    close_dialog(s);
+    s->dialog = lv_obj_create(s->root);
+    lv_obj_remove_style_all(s->dialog);
+    lv_obj_remove_flag(s->dialog, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(s->dialog, lv_pct(100), lv_pct(100));
+    lv_obj_set_style_bg_color(s->dialog, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s->dialog, LV_OPA_60, 0);
+    bool autostart = entry->autostart != UI_APP_AUTOSTART_UNAVAILABLE;
+    s->choice_count = confirm ? 2 : autostart ? 4 : 3;
+    int top = dialog_choices_top(s->choice_count);
+    lv_obj_t *panel = hf_panel(s->dialog, 12, top - 100, 336, 88, LV_OPA_COVER);
+    hf_label(panel, 14, 10, 308, UI_FONT_HEAD, confirm ? "确认删除？" :
+             s->applications ? "应用操作" : "干员操作");
+    lv_obj_t *label = hf_label(panel, 14, 48, 308, UI_FONT_BODY, entry->name);
+    lv_obj_set_height(label, S(30));
+    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+    bool can_move = !confirm && (can_move_to(s, entry, s->selected - 1) ||
+                                  can_move_to(s, entry, s->selected + 1));
+    const char *autostart_text = entry->autostart == UI_APP_AUTOSTART_ON ?
+        "取消自启动" : "设为开机自启动";
+    const struct {
+        catalog_action_t action;
+        const char *label;
+        bool enabled;
+    } items[] = {
+        {confirm ? CHOICE_CANCEL : CHOICE_MOVE, confirm ? "取消" : "移动", confirm || can_move},
+        {confirm ? CHOICE_CONFIRM_DELETE : CHOICE_DELETE, "删除", entry->deletable},
+        {autostart ? CHOICE_AUTOSTART : CHOICE_CANCEL, autostart ? autostart_text : "取消", true},
+        {CHOICE_CANCEL, "取消", true},
+    };
+    for (int i = 0; i < s->choice_count; ++i) {
+        catalog_choice_t *choice = &s->choices[i];
+        choice->action = items[i].action;
+        choice->enabled = items[i].enabled;
+        hf_menu_item_create(&choice->item, s->dialog, UI_MENU_X, items[i].label);
+        lv_obj_t *row = choice->item.row;
+        lv_obj_t *text = lv_obj_get_child_by_type(row, 1, &lv_label_class);
+        lv_obj_set_width(text, S(154));
+        hf_center_label(text, 14, UI_MENU_ROW_HEIGHT / 2);
+        lv_obj_set_y(row, S(top + i * UI_MENU_ROW_STEP));
+        if (!choice->enabled) {
+            lv_obj_set_style_opa(row, LV_OPA_50, 0);
+        } else {
+            lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_event_cb(row, choice_clicked, LV_EVENT_CLICKED, s);
+        }
+    }
+    s->choice = 0;
+    focus_choice(s, confirm ? 0 : s->choice_count - 1);
 }
 
 bool catalog_key(bool applications, uint32_t key)
 {
     catalog_t *s = applications ? &apps : &operators;
-    if (!applications && reordering && (key == LV_KEY_ENTER || key == LV_KEY_ESC)) {
-        finish_reorder();
+    if (s->dialog) {
+        if (key == LV_KEY_ESC) close_dialog(s);
+        else if (key == LV_KEY_ENTER) choose_action(s, s->choice);
+        else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
+            int step = key == LV_KEY_RIGHT ? 1 : -1;
+            int next = s->choice + step;
+            while (next >= 0 && next < s->choice_count && !s->choices[next].enabled) next += step;
+            if (next >= 0 && next < s->choice_count) focus_choice(s, next);
+        }
+        return true;
+    }
+    s->notice = NULL;
+    if (s->reordering && (key == LV_KEY_ENTER || key == LV_KEY_ESC)) {
+        finish_reorder(s);
         s->selection_pending = true;
     } else if (key == LV_KEY_ESC) screen_show(SCREEN_MAINMENU);
     else if (key == LV_KEY_ENTER) {
@@ -324,10 +504,13 @@ bool catalog_key(bool applications, uint32_t key)
     } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
         int next = s->selected + (key == LV_KEY_RIGHT ? 1 : -1);
         if (next >= 0 && next < s->count) {
-            if (!applications && reordering) {
-                if (ui_backend_oplist_count() != s->count) return true;
-                ui_backend_oplist_move(s->selected, next);
-                order_changed = true;
+            if (s->reordering) {
+                entry_t entry;
+                if (catalog_count(s) != s->count || !selected_target(s, &entry) ||
+                    !can_move_to(s, &entry, next) ||
+                    !ui_backend_catalog_move(applications, s->selected, next, &s->target_uuid, s->target_sd))
+                    return true;
+                s->order_changed = true;
             }
             s->selected = next;
             remembered[applications] = next;
@@ -347,28 +530,51 @@ void catalog_tick(bool applications)
     }
     if (lv_tick_elaps(s->last_poll) < 300) return;
     s->last_poll = lv_tick_get();
-    bool changed = s->count != (applications ? ui_backend_applist_count() : ui_backend_oplist_count());
+    int count = catalog_count(s);
+    if (count < 0) return;
+    bool changed = s->count != count;
     if (!applications) changed |= s->playing != ui_backend_oplist_current();
     else for (int i = 0; i < s->visible + 2 && !changed; i++) {
         ui_app_entry_t e;
         if (ui_backend_applist_get(s->first + i - 1, &e))
             changed = s->states[i] != ((int)e.state | (e.extension_only ? 0x100 : 0));
     }
-    if (changed) refresh(s, false);
+    if (changed) {
+        s->notice = NULL;
+        refresh(s, false);
+    }
+}
+
+void catalog_invalidate(bool applications)
+{
+    catalog_t *s = applications ? &apps : &operators;
+    close_dialog(s);
+    finish_reorder(s);
+    s->notice = NULL;
+    s->selection_pending = true;
 }
 
 lv_obj_t *screen_oplist_create(void) { return catalog_create(false); }
 void screen_oplist_tick(void) { catalog_tick(false); }
 bool screen_oplist_key(uint32_t key) { return catalog_key(false, key); }
 
-bool screen_oplist_supports_extra_hold(void)
+bool catalog_supports_extra_hold(bool applications)
 {
-    return !reordering && operators.count >= 2;
+    catalog_t *s = applications ? &apps : &operators;
+    return !s->reordering && !s->dialog && s->count > 0;
 }
 
-void screen_oplist_extra_hold(void)
+void catalog_extra_hold(bool applications)
 {
-    if (!screen_oplist_supports_extra_hold() || ui_backend_oplist_count() != operators.count) return;
-    reordering = true;
-    operators.selection_pending = true;
+    catalog_t *s = applications ? &apps : &operators;
+    entry_t entry;
+    if (!catalog_supports_extra_hold(applications) || catalog_count(s) != s->count ||
+        !get_entry(applications, s->selected, &entry)) return;
+    s->target_uuid = entry.uuid;
+    s->target_sd = entry.sd;
+    s->notice = NULL;
+    show_dialog(s, &entry, false);
 }
+
+bool screen_oplist_supports_extra_hold(void) { return catalog_supports_extra_hold(false); }
+void screen_oplist_extra_hold(void) { catalog_extra_hold(false); }

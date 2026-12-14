@@ -25,7 +25,7 @@ static struct {
     uint32_t checked;
 } view;
 
-static bool read_clock(struct tm *local, int *automatic, int *offset)
+static bool read_settings(int *automatic, int *offset)
 {
     int valid = 0;
     *automatic = -1;
@@ -39,8 +39,34 @@ static bool read_clock(struct tm *local, int *automatic, int *offset)
         }
         fclose(file);
     }
+    return valid == 1;
+}
+
+static bool read_clock(struct tm *local, int *automatic, int *offset)
+{
+    bool valid = read_settings(automatic, offset);
     time_t now = time(NULL) + *offset * 60;
-    return valid == 1 && gmtime_r(&now, local) && local->tm_year >= 120 && local->tm_year < 200;
+    return valid && gmtime_r(&now, local) && local->tm_year >= 120 && local->tm_year < 200;
+}
+
+void screen_clock_timestamp(uint32_t ts, char text[16])
+{
+    struct tm local;
+    time_t when = ts;
+#if EPASS_PLATFORM_F1C || defined(EPASS_PC_TARGET)
+#ifdef _WIN32
+    bool valid = localtime_s(&local, &when) == 0;
+#else
+    bool valid = localtime_r(&when, &local) != NULL;
+#endif
+#else
+    int automatic, offset;
+    read_settings(&automatic, &offset);
+    when += offset * 60;
+    bool valid = gmtime_r(&when, &local) != NULL;
+#endif
+    if (!valid || local.tm_year < 120 || !strftime(text, 16, "%m-%d %H:%M", &local))
+        strcpy(text, "时间未知");
 }
 
 void screen_clock_text(char text[6])

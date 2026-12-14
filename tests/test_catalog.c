@@ -7,6 +7,7 @@
 #include "config.h"
 #include "render/ui_palette.h"
 #include "screen_applist.h"
+#include "screen_catalog.h"
 #include "screen_oplist.h"
 #include "screen_manager.h"
 #include "ui/font_registry.h"
@@ -21,9 +22,10 @@ static int app_count, op_count, playing, launched = -1;
 static char names[PRTS_OPERATORS_MAX][40], icon_path[sizeof(((ui_op_entry_t *)0)->logo_path)];
 static bool running[APPS_MAX];
 static bool ext_only[APPS_MAX];
+static ui_app_autostart_t autostart;
 static uint32_t now;
 static unsigned inputs, frames, entry_reads;
-static unsigned moves, saves;
+static unsigned moves, saves, deletes;
 static uint8_t indexed[UI_WIDTH];
 
 lv_group_t *screens_group(void) { return group; }
@@ -40,8 +42,9 @@ bool ui_backend_applist_get(int i, ui_app_entry_t *out)
         .logo_path = i % 3 ? icon_path : "", .version = "1.0",
         .kind = ext_only[i] ? "文件查看器" : "后台应用",
         .state = (!ext_only[i] && running[i]) ? UI_APP_BG : UI_APP_STOPPED,
-        .sd = i % 2 == 0,
-        .extension_only = ext_only[i]};
+        .autostart = i == 0 && !ext_only[i] ? autostart : UI_APP_AUTOSTART_UNAVAILABLE,
+        .sd = true,
+        .extension_only = ext_only[i], .deletable = true};
     return true;
 }
 
@@ -53,27 +56,44 @@ bool ui_backend_oplist_get(int i, ui_op_entry_t *out)
     strcpy(out->desc, "干员介绍");
     if (i % 3) snprintf(out->logo_path, sizeof(out->logo_path), "%s", icon_path);
     out->res = "720";
+    out->deletable = true;
     return true;
 }
 
 void ui_backend_oplist_select(int i) { playing = i; }
-void ui_backend_oplist_move(int from, int to)
+bool ui_backend_catalog_move(bool applications, int from, int to, const uuid_t *uuid, bool sd)
 {
-    assert(from >= 0 && from < op_count && to >= 0 && to < op_count && abs(to - from) == 1);
+    int count = applications ? app_count : op_count;
+    assert(from >= 0 && from < count && to >= 0 && to < count && abs(to - from) == 1);
+    assert(uuid && sd == applications);
+    assert(!applications || ext_only[from] == ext_only[to]);
     char tmp[sizeof(names[0])];
     memcpy(tmp, names[from], sizeof(tmp));
     memcpy(names[from], names[to], sizeof(tmp));
     memcpy(names[to], tmp, sizeof(tmp));
-    if (playing == from) playing = to;
-    else if (playing == to) playing = from;
+    if (!applications && playing == from) playing = to;
+    else if (!applications && playing == to) playing = from;
     ++moves;
+    return true;
 }
-void ui_backend_oplist_save_order(void) { ++saves; }
+void ui_backend_catalog_save_order(bool applications) { (void)applications; ++saves; }
+bool ui_backend_catalog_delete(bool applications, int index, const uuid_t *uuid, bool sd)
+{
+    assert(index == 0 && uuid && sd == applications);
+    ++deletes;
+    return true;
+}
 bool ui_backend_applist_select(int i)
 {
     assert(i >= 0 && i < app_count);
     launched = i;
     return !ext_only[i];
+}
+bool ui_backend_applist_set_autostart(int i, const uuid_t *uuid, bool enabled)
+{
+    assert(i == 0 && uuid && !ext_only[i]);
+    autostart = enabled ? UI_APP_AUTOSTART_ON : UI_APP_AUTOSTART_OFF;
+    return true;
 }
 
 static uint32_t tick(void) { return now; }
@@ -228,6 +248,56 @@ static void check_burst(lv_obj_t *page, lv_obj_t *home, int *selected)
     check(page, true, 0, app_count, true);
 }
 
+static void select_move(bool (*key)(uint32_t))
+{
+    assert(key(LV_KEY_LEFT));
+    assert(key(LV_KEY_LEFT));
+    assert(key(LV_KEY_ENTER));
+}
+
+static void check_actions(bool applications)
+{
+    bool (*key)(uint32_t) = applications ? screen_applist_key : screen_oplist_key;
+    void (*hold)(void) = applications ? screen_applist_extra_hold : screen_oplist_extra_hold;
+    unsigned start_deletes = deletes;
+    hold();
+    advance(1);
+    assert(key(LV_KEY_ENTER));
+    assert(deletes == start_deletes);
+    hold();
+    assert(key(LV_KEY_LEFT));
+    assert(key(LV_KEY_ENTER));
+    assert(key(LV_KEY_ENTER));
+    assert(deletes == start_deletes);
+    hold();
+    assert(key(LV_KEY_LEFT));
+    assert(key(LV_KEY_ENTER));
+    assert(key(LV_KEY_RIGHT));
+    assert(key(LV_KEY_ENTER));
+    assert(deletes == start_deletes + 1);
+}
+
+static void check_autostart(lv_obj_t *page)
+{
+    ext_only[0] = false;
+    autostart = UI_APP_AUTOSTART_OFF;
+    for (int enabled = 1; enabled >= 0; --enabled) {
+        screen_applist_extra_hold();
+        lv_obj_t *dialog = lv_obj_get_child(page, -1);
+        lv_obj_t *row = lv_obj_get_child(dialog, 3);
+        lv_obj_t *label = lv_obj_get_child_by_type(row, 1, &lv_label_class);
+        assert(!strcmp(lv_label_get_text(label), enabled ? "设为开机自启动" : "取消自启动"));
+        advance(1);
+        assert(screen_applist_key(LV_KEY_LEFT) && screen_applist_key(LV_KEY_ENTER));
+        assert(autostart == (enabled ? UI_APP_AUTOSTART_ON : UI_APP_AUTOSTART_OFF));
+        screen_applist_tick();
+        lv_obj_t *meta = lv_obj_get_child(lv_obj_get_child(page, 1), 4);
+        assert((strstr(lv_label_get_text(meta), "自启动") != NULL) == (enabled != 0));
+    }
+    ext_only[0] = true;
+    autostart = UI_APP_AUTOSTART_UNAVAILABLE;
+}
+
 static void check_reorder(lv_obj_t *ops, lv_obj_t *home)
 {
     destination = SCREEN_OPLIST;
@@ -238,19 +308,25 @@ static void check_reorder(lv_obj_t *ops, lv_obj_t *home)
     op_count = 1;
     now += 301;
     screen_oplist_tick();
-    assert(!screen_oplist_supports_extra_hold());
-    screen_oplist_extra_hold();
+    assert(screen_oplist_supports_extra_hold());
+    check_actions(false);
+    strcpy(names[0], "兜底干员");
+    catalog_invalidate(false);
+    screen_oplist_tick();
+    lv_obj_t *brief = lv_obj_get_child(ops, 1);
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(brief, 2)), "兜底干员"));
+    memcpy(names[0], name, sizeof(name));
     op_count = 3;
     now += 301;
     screen_oplist_tick();
     assert(screen_oplist_supports_extra_hold());
-    lv_obj_t *brief = lv_obj_get_child(ops, 1);
     lv_obj_t *desc = lv_obj_get_child(brief, 3);
     lv_obj_t *meta = lv_obj_get_child(brief, 4);
     assert(!strcmp(lv_label_get_text(desc), "干员介绍"));
     assert(!strcmp(lv_label_get_text(meta), "720   NAND"));
     screen_oplist_extra_hold();
     assert(!screen_oplist_supports_extra_hold());
+    select_move(screen_oplist_key);
 
     assert(screen_oplist_key(LV_KEY_LEFT));
     assert(screen_oplist_key(LV_KEY_RIGHT));
@@ -261,7 +337,7 @@ static void check_reorder(lv_obj_t *ops, lv_obj_t *home)
     assert(moves == start_moves + 2 && saves == start_saves && playing == 2);
     assert(!strcmp(name, names[2]));
     assert(!strcmp(lv_label_get_text(lv_obj_get_child(brief, 2)), name));
-    assert(!strcmp(lv_label_get_text(desc), "排序中：上下滑动移动干员，轻触或长按保存。"));
+    assert(!strcmp(lv_label_get_text(desc), "排序中：上下滑动移动，轻触或长按保存。"));
     assert(!strcmp(lv_label_get_text(meta), "720   NAND"));
     lv_obj_t *track = lv_obj_get_child(lv_obj_get_child(ops, 0), 0);
     lv_obj_t *picked = lv_obj_get_child(track, 3);
@@ -274,10 +350,12 @@ static void check_reorder(lv_obj_t *ops, lv_obj_t *home)
     assert(!strcmp(lv_label_get_text(desc), "干员介绍"));
     assert(!strcmp(lv_label_get_text(meta), "720   NAND"));
     screen_oplist_extra_hold();
+    select_move(screen_oplist_key);
     assert(screen_oplist_key(LV_KEY_LEFT));
     assert(screen_oplist_key(LV_KEY_ESC));
     assert(playing == 1 && saves == start_saves + 2 && destination == SCREEN_OPLIST);
     screen_oplist_extra_hold();
+    select_move(screen_oplist_key);
     assert(screen_oplist_key(LV_KEY_LEFT));
     lv_screen_load(home);
     assert(playing == 0 && saves == start_saves + 3 && !strcmp(name, names[0]));
@@ -369,6 +447,25 @@ static void exercise(int theme, lv_obj_t *home)
     screen_applist_key(LV_KEY_ENTER);
     assert(launched == selected && destination == SCREEN_APPLIST);
 
+    while (selected > 0) move(page, &selected, -1, 200);
+    check_autostart(page);
+    check_actions(true);
+    ext_only[2] = false;
+    unsigned start_moves = moves, start_saves = saves;
+    screen_applist_extra_hold();
+    select_move(screen_applist_key);
+    assert(screen_applist_key(LV_KEY_RIGHT));
+    assert(screen_applist_key(LV_KEY_RIGHT));
+    assert(screen_applist_key(LV_KEY_ENTER));
+    assert(moves == start_moves + 1 && saves == start_saves + 1 && destination == SCREEN_APPLIST);
+    screen_applist_tick();
+    advance(200);
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(lv_obj_get_child(page, 1), -1)), "02 / 03"));
+    char name[sizeof(names[0])];
+    memcpy(name, names[0], sizeof(name));
+    memcpy(names[0], names[1], sizeof(name));
+    memcpy(names[1], name, sizeof(name));
+
     assert(descendants(page) == objects);
     screen_applist_key(LV_KEY_ESC);
     assert(destination == SCREEN_MAINMENU);
@@ -417,6 +514,6 @@ int main(void)
     exercise(0, home);
     exercise(1, home);
     lv_display_delete(display);
-    puts("PASS: 长列表导航、后台标记、复用、干员排序与保存");
+    puts("PASS: 长列表导航、后台标记、复用、干员和应用的移动、删除确认与取消");
     return 0;
 }

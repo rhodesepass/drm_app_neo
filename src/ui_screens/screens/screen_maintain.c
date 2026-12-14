@@ -5,6 +5,7 @@
 #include "ui_backend.h"
 #include "ui_screens/handoff.h"
 #include "ui_metrics.h"
+#include "system/bmc_ble_ctrl.h"
 #include "system/factory_reset.h"
 #include "system/sd_format.h"
 
@@ -185,7 +186,7 @@ static void open_factory(void)
         return;
     }
     snprintf(ui.message, sizeof(ui.message),
-             "将清空所有设置、已安装的应用和用户数据，回到出厂状态。\n\n"
+             "将清空系统盘的个人文件、设置、应用和已隔离的旧修改。\n\n"
              "确认后立即重启，清理在开机时自动进行。\n"
              "固件版本不变，数据盘不受影响。");
     ui.confirm_focus = 0;
@@ -240,6 +241,9 @@ static void confirm_proceed(void)
         return;
     }
     if (ui.page == MAINTAIN_FACTORY) {
+#if !EPASS_PLATFORM_F1C
+        bmc_ble_factory_reset();
+#endif
         if (factory_reset_arm(&ui.reset, error, sizeof(error)) != 0) {
             show_text("无法恢复出厂", error);
             return;

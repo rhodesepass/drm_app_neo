@@ -58,8 +58,10 @@ def gen_literals():
 
 def gen_icons():
     codes = set()
-    icons_h = os.path.join(REPO, "src", "icons.h")
-    if os.path.isfile(icons_h):
+    for header in ("icons.h", "ui/radio_icons.h"):
+        icons_h = os.path.join(REPO, "src", header)
+        if not os.path.isfile(icons_h):
+            continue
         txt = read_text(icons_h)
         for m in re.findall(r"\\u([0-9a-fA-F]{4})", txt):
             codes.add(int(m, 16))

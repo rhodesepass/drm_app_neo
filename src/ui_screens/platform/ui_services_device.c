@@ -54,6 +54,7 @@ static curr_screen_t unmap_screen(screen_id_t s)
 {
     switch (s) {
         case SCREEN_ABOUT: return curr_screen_t_SCREEN_ABOUT;
+        case SCREEN_STREETPASS:
         case SCREEN_MAINMENU:   return curr_screen_t_SCREEN_MAINMENU;
         case SCREEN_OPLIST:     return curr_screen_t_SCREEN_OPLIST;
         case SCREEN_SYSINFO:    return curr_screen_t_SCREEN_SYSINFO;
@@ -69,6 +70,8 @@ static curr_screen_t unmap_screen(screen_id_t s)
         case SCREEN_FIDO:       return curr_screen_t_SCREEN_SETTINGS;
         case SCREEN_MAINTAIN:   return curr_screen_t_SCREEN_SETTINGS;
         case SCREEN_CLOCK:      return curr_screen_t_SCREEN_SETTINGS;
+        case SCREEN_BLUETOOTH:  return curr_screen_t_SCREEN_SETTINGS;
+        case SCREEN_PACKAGES:   return curr_screen_t_SCREEN_SETTINGS;
         default:                return curr_screen_t_SCREEN_MAINMENU;
     }
 }

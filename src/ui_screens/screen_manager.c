@@ -16,8 +16,16 @@
 #include "screens/screen_displayimg.h"
 #include "screens/screen_filemanager.h"
 #include "screens/screen_settings.h"
+#ifdef EPASS_RADIO
+#include "screens/screen_wifi.h"
+#endif
 #include "screens/screen_clock.h"
+#include "screens/screen_bluetooth.h"
+#include "screens/screen_streetpass.h"
+#include "screens/screen_packages.h"
+#include "system/streetpass.h"
 #include "screens/screen_applist.h"
+#include "screens/screen_catalog.h"
 #include "screens/screen_warning.h"
 #include "screens/screen_confirm.h"
 #include "screens/screen_usbselect.h"
@@ -41,8 +49,13 @@ static screen_entry_t pages[SCREEN_COUNT] = {
     [SCREEN_OPLIST] = {screen_oplist_create, screen_oplist_tick, screen_oplist_key,
                        .supports_extra_hold = screen_oplist_supports_extra_hold,
                        .extra_hold = screen_oplist_extra_hold},
-    [SCREEN_APPLIST] = {screen_applist_create, screen_applist_tick, screen_applist_key},
+    [SCREEN_APPLIST] = {screen_applist_create, screen_applist_tick, screen_applist_key,
+                        .supports_extra_hold = screen_applist_supports_extra_hold,
+                        .extra_hold = screen_applist_extra_hold},
     [SCREEN_FILEMANAGER] = {screen_filemanager_create, screen_filemanager_tick, screen_filemanager_key},
+#ifdef EPASS_RADIO
+    [SCREEN_WIFI] = {screen_wifi_create, screen_wifi_tick, screen_wifi_key},
+#endif
     [SCREEN_SETTINGS] = {screen_settings_create, screen_settings_tick, screen_settings_key},
     [SCREEN_SYSINFO] = {screen_sysinfo_create, screen_sysinfo_tick, screen_sysinfo_key},
     [SCREEN_DISPLAYIMG] = {screen_displayimg_create, screen_displayimg_tick, screen_displayimg_key},
@@ -54,6 +67,11 @@ static screen_entry_t pages[SCREEN_COUNT] = {
     [SCREEN_FIDO] = {screen_fido_create, NULL, screen_fido_key},
     [SCREEN_MAINTAIN] = {screen_maintain_create, screen_maintain_tick, screen_maintain_key},
     [SCREEN_CLOCK] = {screen_clock_create, screen_clock_tick, screen_clock_key},
+    [SCREEN_BLUETOOTH] = {screen_bluetooth_create, screen_bluetooth_tick, screen_bluetooth_key},
+    [SCREEN_PACKAGES] = {screen_packages_create, screen_packages_tick, screen_packages_key},
+    [SCREEN_STREETPASS] = {screen_streetpass_create, screen_streetpass_tick, screen_streetpass_key,
+                         .supports_extra_hold = screen_streetpass_supports_extra_hold,
+                         .extra_hold = screen_streetpass_extra_hold},
 };
 static _Atomic(screen_id_t) current = SCREEN_SPINNER;
 static lv_group_t *group;
@@ -144,6 +162,9 @@ static bool hide_page(int edge)
 static void draw_page(screen_id_t id, int entrance)
 {
     load(id);
+#if !EPASS_PLATFORM_F1C
+    if (id == SCREEN_MAINMENU) screen_mainmenu_set_unread(streetpass_unread_count());
+#endif
     if (pages[id].tick) pages[id].tick();
     lv_obj_t *root = lv_screen_active();
     lv_obj_invalidate(root);
@@ -313,10 +334,23 @@ void screens_tick(void)
         return;
     }
     if (pages[current].tick) pages[current].tick();
+#if !EPASS_PLATFORM_F1C
+    if (current != SCREEN_STREETPASS) {
+        static uint32_t last_sp_check;
+        if (!last_sp_check || lv_tick_elaps(last_sp_check) >= 5000) {
+            last_sp_check = lv_tick_get();
+            if (streetpass_peek_bmc_unread() > 0)
+                (void)streetpass_sync_inbox();
+            if (current == SCREEN_MAINMENU) screen_mainmenu_set_unread(streetpass_unread_count());
+        }
+    }
+#endif
 }
 
 void screens_rebuild(screen_id_t id)
 {
+    if (id == current && (id == SCREEN_OPLIST || id == SCREEN_APPLIST))
+        catalog_invalidate(id == SCREEN_APPLIST);
     if ((unsigned)id < SCREEN_COUNT && pages[id].obj) pages[id].rebuild = true;
 }
 

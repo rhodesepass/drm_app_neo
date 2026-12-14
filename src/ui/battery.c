@@ -1,6 +1,7 @@
 // UI 电池电量指示。数据来自 power_supply class 的 capacity/status，
 // 两个板型底下路线不同但接口一致，见 buildroot/board/rhodesisland/epass/BATTERY.md。
 #include "ui/battery.h"
+#include "ui/battery_level.h"
 #include "ui_screens/handoff.h"
 #include "ui_screens/screens/screen_clock.h"
 #include "ui_screens/ui_services.h"
@@ -11,6 +12,9 @@
 #include "utils/bmc.h"
 #include "config.h"
 #include "icons.h"
+#ifdef EPASS_RADIO
+#include "ui/radio.h"
+#endif
 #include "ui_metrics.h"
 #include "lvgl.h"
 #include <dirent.h>
@@ -29,6 +33,7 @@ static lv_obj_t * g_battery_obj = NULL;
 static lv_timer_t *g_clock_timer;
 static lv_obj_t *g_clock_obj;
 static int g_low_bat_count = 0;
+static int g_bars;
 
 // 读 capacity/status 会触发一次 ADC 转换，阻塞 0.13~0.26s，不能放 LVGL 线程里同步读：
 // 独立线程采样，LVGL timer 只消费缓存值。
@@ -121,18 +126,26 @@ static void * battery_sample_thread(void * arg){
         // 化整为零地睡，destroy 时 join 不用等满一个周期
         for (int i = 0; i < UI_BATTERY_TIMER_TICK_PERIOD / 100000; i++) {
             if (!atomic_load(&g_sample_run)) break;
+#ifdef EPASS_RADIO
+            if (i % 10 == 0 || radio_flight() == -2) radio_sample();
+#endif
             usleep(100000);
         }
     }
     return NULL;
 }
 
-static void position_clock(void)
+static void position_status_bar(void)
 {
     int x = S(UI_BATTERY_PADDING);
+#ifdef EPASS_RADIO
+    int width = radio_render();
+    if (width) x += width + S(6);
+#endif
+    lv_obj_set_x(g_battery_obj, x);
     if (*lv_label_get_text(g_battery_obj)) {
         lv_obj_update_layout(g_battery_obj);
-        x = lv_obj_get_x(g_battery_obj) + lv_obj_get_width(g_battery_obj) + S(6);
+        x += lv_obj_get_width(g_battery_obj) + S(6);
     }
     lv_obj_set_x(g_clock_obj, x);
 }
@@ -141,11 +154,14 @@ static void ui_clock_timer_cb(lv_timer_t *timer)
 {
     char text[6];
     screen_clock_text(text);
-    if (!strcmp(lv_label_get_text(g_clock_obj), text)) return;
+    if (!strcmp(lv_label_get_text(g_clock_obj), text)) {
+        position_status_bar();
+        return;
+    }
 
     lv_label_set_text(g_clock_obj, text);
     hf_center_label(g_clock_obj, UI_BATTERY_PADDING, UI_BATTERY_PADDING + UI_BATTERY_SIZE / 2);
-    position_clock();
+    position_status_bar();
 }
 
 // 由LVGL timer回调触发。
@@ -154,35 +170,26 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
     int sample = atomic_load(&g_sample);
     if (sample < 0) {
         g_low_bat_count = 0;
+        g_bars = 0;
         lv_label_set_text(g_battery_obj, "");
-        position_clock();
+        position_status_bar();
         return;
     }
     int capacity = sample & 0xff;
     int charging = sample & 0x100;
     log_debug("battery: %d%% %s", capacity, charging ? "charging" : "discharging");
 
-    const char * bat_char;
-    if (capacity <= UI_BATTERY_EMPTY_PERCENT) {
-        bat_char = UI_BATTERY_EMPTY_CHAR;
-    }
-    else if (capacity <= UI_BATTERY_1_4_PERCENT) {
-        bat_char = UI_BATTERY_1_4_CHAR;
-    }
-    else if (capacity <= UI_BATTERY_1_2_PERCENT) {
-        bat_char = UI_BATTERY_1_2_CHAR;
-    }
-    else if (capacity <= UI_BATTERY_3_4_PERCENT) {
-        bat_char = UI_BATTERY_3_4_CHAR;
-    }
-    else {
-        bat_char = UI_BATTERY_FULL_CHAR;
-    }
+    static const char *const icons[] = {
+        UI_BATTERY_EMPTY_CHAR, UI_BATTERY_1_4_CHAR, UI_BATTERY_1_2_CHAR,
+        UI_BATTERY_3_4_CHAR, UI_BATTERY_FULL_CHAR,
+    };
+    g_bars = battery_bars(capacity, g_bars);
+    const char *bat_char = icons[g_bars];
     if (charging)
         lv_label_set_text_fmt(g_battery_obj, "%s%s", UI_BATTERY_CHARGING_CHAR, bat_char);
     else
         lv_label_set_text(g_battery_obj, bat_char);
-    position_clock();
+    position_status_bar();
 
     if (!charging && capacity <= UI_BATTERY_EMPTY_PERCENT) {
         g_low_bat_count++;
@@ -204,6 +211,7 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
 
 int ui_battery_init(void){
     atomic_store(&g_sample, -1);
+    g_bars = 0;
     g_low_bat_count = 0;
     atomic_store(&g_sample_run, 1);
     if (pthread_create(&g_sample_thread, NULL, battery_sample_thread, NULL) != 0) {
@@ -229,6 +237,9 @@ int ui_battery_init(void){
     g_clock_obj = hf_label_unclipped(layer, UI_BATTERY_PADDING, UI_BATTERY_PADDING, 72, UI_FONT_TITLE, "");
     lv_obj_set_style_text_color(g_clock_obj, lv_color_white(), 0);
     hf_label_outline(g_clock_obj);
+#ifdef EPASS_RADIO
+    radio_init(layer);
+#endif
     ui_clock_timer_cb(NULL);
 
     g_battery_timer = lv_timer_create(ui_battery_timer_cb, UI_BATTERY_TIMER_TICK_PERIOD / 1000, NULL);
@@ -243,6 +254,9 @@ fail:
 }
 
 void ui_battery_destroy(void){
+#ifdef EPASS_RADIO
+    radio_destroy();
+#endif
     if (g_clock_timer) lv_timer_delete(g_clock_timer);
     if (g_battery_timer) lv_timer_delete(g_battery_timer);
     if (g_clock_obj) lv_obj_delete(g_clock_obj);

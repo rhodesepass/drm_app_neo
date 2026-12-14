@@ -208,6 +208,21 @@ void menu_row_cache_selection_changed(int old_index, int new_index)
     }
 }
 
+void menu_row_cache_content_changed(lv_obj_t *row)
+{
+    if (!cache) return;
+    for (unsigned i = 0; i < cache->count; ++i) {
+        row_t *r = &cache->rows[i];
+        if (r->widget != row) continue;
+        // 两种选中状态的扫描行都含旧角标。
+        memset(r->ids, 0, sizeof(r->ids));
+        memset(r->filled, 0, sizeof(r->filled));
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(row);
+        break;
+    }
+}
+
 bool menu_row_cache_draws_focus(const lv_obj_t *window)
 {
     return cache && cache->active && cache->window == window;

@@ -38,8 +38,7 @@ message(STATUS "Git commit: ${GIT_COMMIT}")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# TARGET_PC=ON  → 只编 PC 端 (app_pc_360 / app_pc_720)
-# TARGET_PC=OFF → 只编设备端 (app_360 / app_720)，默认
+# D1s 使用 720 屏。F1C 仍有两种屏幕。
 option(TARGET_PC "Build PC targets only (OFF = device targets only)" OFF)
 if(TARGET_PC)
   message(STATUS "TARGET_PC=ON  → building PC targets only")
@@ -241,6 +240,7 @@ set(EPASS_SOURCES
 
   src/apps/apps.c
   src/apps/apps_sort.c
+  src/apps/apps_autostart.c
   src/apps/extmap.c
   src/apps/apps_cfg_parse.c
   src/apps/ipc_common.c
@@ -273,9 +273,17 @@ set(EPASS_SOURCES
   src/ui_screens/screens/screen_filemanager.c
   src/ui_screens/screens/screen_settings.c
   src/ui_screens/screens/screen_clock.c
+  src/ui_screens/screens/screen_bluetooth.c
+  src/ui_screens/screens/screen_streetpass.c
+  src/ui_screens/screens/card_input.c
+  src/ui_screens/screens/badge_editor.c
+  src/ui_screens/screens/screen_packages.c
   src/ui_screens/screens/screen_fido.c
   src/ui_screens/screens/screen_maintain.c
   src/fido/fido_store.c
+  src/system/bmc_ble_ctrl.c
+  src/system/streetpass.c
+  src/system/badge_library.c
   src/system/boot_info.c
   src/system/boot_source.c
   src/system/factory_reset.c
@@ -325,7 +333,7 @@ file(GLOB RES_PNG  CONFIGURE_DEPENDS ${ASSETS_DIR}/*.png ${ASSETS_DIR}/*.c8)
 file(GLOB RES_FONT CONFIGURE_DEPENDS ${FONT_DIR}/*.otf)
 
 # 两档共用一份 fallback；资源单独更新时也要复制，无需重新链接播放器。
-function(add_fallback_assets app_360 app_720)
+function(add_fallback_assets app_720)
   set(copy_script "${CMAKE_CURRENT_BINARY_DIR}/copy_fallback_$<CONFIG>.cmake")
   set(fallback_dir "${ASSETS_DIR}/fallback")
   file(GLOB_RECURSE files RELATIVE "${fallback_dir}" CONFIGURE_DEPENDS "${fallback_dir}/*")
@@ -335,12 +343,13 @@ function(add_fallback_assets app_360 app_720)
   endforeach()
   file(GENERATE OUTPUT "${copy_script}" CONTENT "${copy_commands}")
   add_custom_target(copy_fallback_assets COMMAND ${CMAKE_COMMAND} -P "${copy_script}" VERBATIM)
-  add_dependencies(${app_360} copy_fallback_assets)
-  add_dependencies(${app_720} copy_fallback_assets)
+  foreach(target IN LISTS ARGV)
+    add_dependencies(${target} copy_fallback_assets)
+  endforeach()
 endfunction()
 
 # ============================================================================
-# 可执行 —— 一次产出两档分辨率 (360x640 / 720x1280)，源码共用，仅屏宏不同。
+# 设备端可执行文件
 # name: 可执行名; screen_define: 屏宏 (覆盖 config.h 的兜底默认)
 # ============================================================================
 function(add_epass_target name screen_define)
@@ -393,10 +402,17 @@ function(add_epass_target name screen_define)
     ${LIBEVDEV_LIBRARIES}
     ${LIBDRM_LIBRARIES}
     ${PNG_LIBRARIES}
+    z
     ${FREETYPE_LIBRARIES}
     lvgl
     srgnvdec::srgnvdec
   )
+  if(NOT EPASS_PLATFORM_F1C)
+    pkg_check_modules(RADIO REQUIRED IMPORTED_TARGET epnetwork epass-app-common)
+    target_compile_definitions(${name} PRIVATE EPASS_RADIO)
+    target_sources(${name} PRIVATE src/ui/radio.c src/ui_screens/screens/screen_wifi.c)
+    target_link_libraries(${name} PkgConfig::RADIO)
+  endif()
   # 资源拷贝：按 config.h 的 res/ 结构落到可执行文件同级
   set(RES_OUT_DIR $<TARGET_FILE_DIR:${name}>/res)
   add_custom_command(TARGET ${name} POST_BUILD
@@ -425,9 +441,13 @@ if(NOT LVGL_FOUND)
 endif()
 
 if(NOT TARGET_PC)
-  add_epass_target(app_360 USE_360_640_SCREEN)
   add_epass_target(app_720 USE_720_1280_SCREEN)
-  add_fallback_assets(app_360 app_720)
+  set(device_targets app_720)
+  if(EPASS_PLATFORM_F1C)
+    add_epass_target(app_360 USE_360_640_SCREEN)
+    list(APPEND device_targets app_360)
+  endif()
+  add_fallback_assets(${device_targets})
 endif()
 
 # ============================================================================
@@ -521,13 +541,17 @@ if(TARGET_PC)
     )
   endfunction()
 
-  add_epass_pc_target(app_pc_360 USE_360_640_SCREEN)
   add_epass_pc_target(app_pc_720 USE_720_1280_SCREEN)
-  add_fallback_assets(app_pc_360 app_pc_720)
+  set(pc_targets app_pc_720)
+  if(EPASS_PLATFORM_F1C)
+    add_epass_pc_target(app_pc_360 USE_360_640_SCREEN)
+    list(APPEND pc_targets app_pc_360)
+  endif()
+  add_fallback_assets(${pc_targets})
   if(EPASS_ENABLE_SPINE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(tests/foreground.cmake)
   endif()
-  message(STATUS "PC targets enabled: app_pc_360 / app_pc_720")
+  message(STATUS "PC targets enabled: ${pc_targets}")
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -542,6 +566,41 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_options(test_operator_index PRIVATE -UNDEBUG)
     target_link_libraries(test_operator_index PRIVATE m)
     add_test(NAME operator_index COMMAND test_operator_index)
+    add_executable(test_apps_autostart tests/test_apps_autostart.c
+      src/apps/apps_autostart.c src/utils/uuid.c src/utils/log.c)
+    target_include_directories(test_apps_autostart PRIVATE src ${LIBDRM_INCLUDE_DIRS})
+    target_compile_definitions(test_apps_autostart PRIVATE EPASS_PC_TARGET EPASS_PC_DATA_DIR="."
+      APPS_AUTOSTART_MARKER="./autostart.boot")
+    target_compile_options(test_apps_autostart PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(test_apps_autostart PRIVATE pthread)
+    add_test(NAME apps_autostart COMMAND test_apps_autostart)
+    add_executable(test_battery_level tests/test_battery_level.c)
+    target_include_directories(test_battery_level PRIVATE src)
+    target_compile_definitions(test_battery_level PRIVATE EPASS_PLATFORM_F1C=0 USE_720_1280_SCREEN)
+    target_compile_options(test_battery_level PRIVATE -UNDEBUG)
+    add_test(NAME battery_level COMMAND test_battery_level)
+    add_executable(test_streetpass tests/test_streetpass.c src/system/streetpass.c src/system/badge_library.c
+      src/ui_screens/screens/card_input.c src/ui_screens/screens/badge_editor.c src/utils/cJSON.c)
+    target_include_directories(test_streetpass PRIVATE src)
+    target_compile_definitions(test_streetpass PRIVATE EPASS_PC_TARGET STREETPASS_TEST SP_STORE_DIR="./streetpass_test")
+    target_compile_options(test_streetpass PRIVATE -UNDEBUG)
+    target_link_libraries(test_streetpass PRIVATE ZLIB::ZLIB m)
+    add_test(NAME streetpass COMMAND test_streetpass)
+    if(TARGET_PC)
+      add_executable(test_streetpass_notice tests/test_streetpass_notice.c
+        src/system/streetpass.c src/system/badge_library.c src/ui_screens/screens/screen_streetpass.c
+        src/ui_screens/screens/card_input.c src/ui_screens/screens/badge_editor.c
+        src/ui_screens/screens/screen_common.c src/ui_screens/styles.c src/ui_screens/handoff.c
+        src/ui/ui_theme.c src/ui/font_registry.c src/utils/respath.c src/utils/log.c src/utils/cJSON.c)
+      target_include_directories(test_streetpass_notice PRIVATE src src/ui_screens src/ui_screens/screens
+        ${FREETYPE_INCLUDE_DIRS})
+      target_compile_definitions(test_streetpass_notice PRIVATE EPASS_PC_TARGET APP_RELEASE
+        USE_720_1280_SCREEN SP_STORE_DIR="./notice_test" _DEFAULT_SOURCE)
+      target_compile_options(test_streetpass_notice PRIVATE -UNDEBUG)
+      target_link_libraries(test_streetpass_notice PRIVATE lvgl ${PNG_LIBRARIES} ${FREETYPE_LIBRARIES} ZLIB::ZLIB m)
+      add_dependencies(test_streetpass_notice app_pc_720)
+      add_test(NAME streetpass_notice COMMAND test_streetpass_notice)
+    endif()
   endif()
   if(NOT TARGET_PC AND EPASS_PLATFORM STREQUAL "d1s")
     add_executable(test_d1s_buffers tests/test_d1s_buffers.c
@@ -571,10 +630,12 @@ if(NOT CMAKE_CROSSCOMPILING)
     tests/test_apps_sort.c
     src/apps/apps_sort.c
     src/apps/extmap.c
+    src/utils/uuid.c
     src/utils/log.c)
   target_include_directories(test_apps_sort PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${LIBDRM_INCLUDE_DIRS})
+  target_compile_definitions(test_apps_sort PRIVATE EPASS_PC_TARGET EPASS_PC_DATA_DIR=".")
   target_compile_options(test_apps_sort PRIVATE
     -Wall -Wextra -Wno-unused-parameter -UNDEBUG)
   add_test(NAME apps_sort COMMAND test_apps_sort)
@@ -584,7 +645,7 @@ endif()
 # 安装规则 (可选)：bin/app_* 与 bin/res/ 同级，保持运行时相对结构
 # ============================================================================
 if(NOT TARGET_PC)
-  install(TARGETS app_360 app_720 DESTINATION bin)
+  install(TARGETS ${device_targets} DESTINATION bin)
   install(DIRECTORY ${ASSETS_DIR}/ DESTINATION bin/res
           FILES_MATCHING PATTERN "*.png" PATTERN "*.c8")
   if(NOT EPASS_FONTS_FOUND)

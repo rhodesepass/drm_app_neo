@@ -15,6 +15,7 @@ static uint8_t image[UI_HEIGHT][UI_WIDTH];
 static uint32_t ticks;
 static bool in_cache_flush;
 static int fail_page, allocated;
+static screen_id_t destination;
 
 void *__real_malloc(size_t bytes);
 void *__wrap_malloc(size_t bytes)
@@ -25,7 +26,7 @@ void *__wrap_malloc(size_t bytes)
 }
 
 lv_group_t *screens_group(void) { return NULL; }
-void screen_show(screen_id_t unused) { (void)unused; abort(); }
+void screen_show(screen_id_t id) { destination = id; }
 static uint32_t tick(void) { return ticks; }
 
 static void flush(lv_display_t *d, const lv_area_t *a, uint8_t *src)
@@ -91,6 +92,22 @@ int main(int argc, char **argv)
     lv_obj_t *menu = screen_mainmenu_create();
     lv_screen_load(menu);
     render("open", 1);
+#if !EPASS_PLATFORM_F1C
+    screen_mainmenu_set_unread(1);
+    render("unread", 20);
+    screen_mainmenu_set_unread(12);
+    render("unread-changed", 20);
+    screen_mainmenu_key(LV_KEY_RIGHT);
+    screen_mainmenu_key(LV_KEY_RIGHT);
+    render("unread-selected", 200);
+    screen_mainmenu_set_unread(100);
+    render("unread-overflow", 30);
+    screen_mainmenu_set_unread(0);
+    render("unread-cleared", 30);
+    screen_mainmenu_key(LV_KEY_LEFT);
+    screen_mainmenu_key(LV_KEY_LEFT);
+    render("unread-back", 200);
+#endif
     swipe();
     if (menu_row_cache_bytes() && !fail_page && menu_row_cache_bytes() < 32 * 1024) abort();
     lv_obj_t *touch = panel(lv_layer_top(), 350);
@@ -136,6 +153,15 @@ int main(int argc, char **argv)
         render("new-theme", 35);
         swipe();
     }
+    screen_mainmenu_key(LV_KEY_RIGHT);
+    screen_mainmenu_key(LV_KEY_RIGHT);
+#if !EPASS_PLATFORM_F1C
+    screen_mainmenu_key(LV_KEY_ENTER);
+    if (destination != SCREEN_STREETPASS) abort();
+    screen_mainmenu_key(LV_KEY_RIGHT);
+#endif
+    screen_mainmenu_key(LV_KEY_ENTER);
+    if (destination != SCREEN_APPLIST) abort();
     if (menu_row_cache_bytes() > 256 * 1024) abort();
     lv_display_delete(d);
     if (menu_row_cache_bytes()) abort();

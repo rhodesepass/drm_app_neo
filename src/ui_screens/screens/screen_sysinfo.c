@@ -11,21 +11,30 @@ enum { VISIBLE = 6, CMDLINE = UI_DEVICE_FIELD_COUNT + 1, COUNT = UI_DEVICE_FIELD
 
 static const char *const names[] = {
     "返回主菜单", "BMC 版本", "电源状态", "电池电量", "电池电压",
+#if !EPASS_PLATFORM_F1C
+    "预计续航",
+#endif
     "程序版本", "程序校验码", "程序生成时间", "内存", "操作系统",
     "硬件型号",
 #if !EPASS_PLATFORM_F1C
-    "芯片型号：",
+    "芯片型号：", "触控 Chip ID", "触控 UID",
 #endif
     "启动方式", "启动参数"
 };
 static const char *const notes[] = {
     "", "设备管理控制器固件版本。", "当前供电与充电状态。",
-    "电池剩余电量。", "电池实时电压。", "当前运行的播放器版本。",
+    "电池剩余电量。", "电池实时电压。",
+#if !EPASS_PLATFORM_F1C
+    "按当前负载估算至 0%，自动关机可能更早。",
+#endif
+    "当前运行的播放器版本。",
     "运行程序的 CRC32 校验码。", "播放器的编译时间。",
     "总内存、可用内存与空闲内存。", "当前系统名称与版本。",
     "设备树中的硬件型号。",
 #if !EPASS_PLATFORM_F1C
     "芯片型号及 SID 产品编号。",
+    "CH32V006 的芯片型号寄存器。",
+    "CH32V006 的 96 位出厂唯一编号。",
 #endif
     "本次从 NAND 或 SD 卡启动。",
     "内核启动参数。轻触查看全文。"
@@ -82,6 +91,12 @@ static void render(bool focus_changed)
         if (item == CMDLINE) value = ui.preview[0] ? ui.preview : "读取中…";
         else if (item != 0) value = ui.loaded ? ui.data.value[item - 1] : "读取中…";
         if (label_update(ui.label[i], names[item])) hf_center_label(ui.label[i], 10, 22);
+#if !EPASS_PLATFORM_F1C
+        lv_label_long_mode_t mode = item == UI_DEVICE_TOUCH_UID + 1 && item == ui.focus ?
+                                    LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_DOT;
+        if (lv_label_get_long_mode(ui.value[i]) != mode)
+            lv_label_set_long_mode(ui.value[i], mode);
+#endif
         if (label_update(ui.value[i], value)) hf_center_label(ui.value[i], 112, 22);
         if (focus_changed) hf_row_selected(ui.row[i], ui.focus == item);
     }

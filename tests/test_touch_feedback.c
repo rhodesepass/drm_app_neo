@@ -116,8 +116,17 @@ LIST(oplist)
 bool screen_oplist_supports_extra_hold(void) { return true; }
 void screen_oplist_extra_hold(void) { ++extra_holds; }
 LIST(applist)
+bool screen_applist_supports_extra_hold(void) { return true; }
+void screen_applist_extra_hold(void) { ++extra_holds; }
+void catalog_invalidate(bool applications) { (void)applications; }
 LIST(settings)
 LIST(clock)
+LIST(bluetooth)
+LIST(streetpass)
+static bool local_badge_selected;
+bool screen_streetpass_supports_extra_hold(void) { return local_badge_selected; }
+void screen_streetpass_extra_hold(void) { ++extra_holds; }
+LIST(packages)
 LIST(sysinfo)
 LIST(displayimg)
 LIST(filemanager)
@@ -299,6 +308,21 @@ static void hold_laps(void)
     screens_touch_feedback(false, 511, 0);
     advance(120);
     assert(!rail_pixel && !rail_bottom_pixel && !beside_rail_pixel);
+    screen_show(SCREEN_APPLIST);
+    advance(220);
+    assert(screens_supports_extra_hold());
+    screens_extra_hold();
+    assert(extra_holds == 2);
+    screen_show(SCREEN_STREETPASS);
+    advance(220);
+    assert(!screens_supports_extra_hold());
+    screens_extra_hold();
+    assert(extra_holds == 2);
+    local_badge_selected = true;
+    assert(screens_supports_extra_hold());
+    screens_extra_hold();
+    assert(extra_holds == 3);
+    local_badge_selected = false;
 }
 
 int main(void)

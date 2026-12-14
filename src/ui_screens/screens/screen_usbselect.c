@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define EPASS_WEB_URL "https://epm.iccmc.cc"
+#define EPASS_WEB_URL "https://epnext.iccmc.cc/app"
 
 enum { USB_DISPLAY = 4 };
 static const struct {

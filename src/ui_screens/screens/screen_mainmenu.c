@@ -8,6 +8,9 @@
 static const struct { const char *name, *title, *detail; screen_id_t page; } entries[] = {
     {"干员", "选择展示内容", "浏览与切换设备中的干员。", SCREEN_OPLIST},
     {"扩列图", "个人展示", "查看用于个人展示的扩列图。", SCREEN_DISPLAYIMG},
+#if !EPASS_PLATFORM_F1C
+    {"擦身通信", "交换名片", "与附近的通行证交换像素徽章和签名。", SCREEN_STREETPASS},
+#endif
     {"应用", "应用入口", "进入设备应用列表。", SCREEN_APPLIST},
     {"文件", "本地文件", "浏览设备存储中的文件。", SCREEN_FILEMANAGER},
     {"设置", "设备偏好", "调节亮度、播放方式与主题。", SCREEN_SETTINGS},
@@ -19,6 +22,8 @@ static int current;
 static hf_menu_item_t items[COUNT];
 static lv_obj_t *window, *track, *title, *detail, *counter;
 static int32_t focus_y;
+static lv_obj_t *unread_dot, *unread_label;
+static uint32_t displayed_unread;
 enum { FOCUS_BORDER = 2 };
 
 static lv_obj_t *container(lv_obj_t *parent, int x, int y, int w, int h)
@@ -32,6 +37,36 @@ static lv_obj_t *container(lv_obj_t *parent, int x, int y, int w, int h)
 }
 
 static void move_track(void *obj, int32_t y) { lv_obj_set_y(obj, y); }
+
+static void create_unread_badge(lv_obj_t *row)
+{
+    displayed_unread = 0;
+    unread_dot = container(row, 0, 9, 20, 20);
+    lv_obj_set_style_radius(unread_dot, S(10), 0);
+    lv_obj_set_style_bg_color(unread_dot, lv_color_hex(0xd93636), 0);
+    lv_obj_set_style_bg_opa(unread_dot, LV_OPA_COVER, 0);
+    unread_label = hf_label_unclipped(unread_dot, 0, 0, 20, UI_FONT_META, "");
+    lv_obj_set_style_text_color(unread_label, lv_color_white(), 0);
+    lv_obj_set_style_text_align(unread_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_add_flag(unread_dot, LV_OBJ_FLAG_HIDDEN);
+}
+
+void screen_mainmenu_set_unread(uint32_t count)
+{
+    if (!unread_dot || count == displayed_unread) return;
+    displayed_unread = count;
+    lv_obj_set_flag(unread_dot, LV_OBJ_FLAG_HIDDEN, !count);
+    if (count) {
+        int width = count > 99 ? 34 : count > 9 ? 26 : 20;
+        lv_obj_set_x(unread_dot, S(164 - width));
+        lv_obj_set_width(unread_dot, S(width));
+        lv_obj_set_width(unread_label, S(width));
+        if (count > 99) lv_label_set_text(unread_label, "99+");
+        else lv_label_set_text_fmt(unread_label, "%u", (unsigned)count);
+        hf_center_label(unread_label, 0, 10);
+    }
+    menu_row_cache_content_changed(lv_obj_get_parent(unread_dot));
+}
 
 static lv_area_t focus_area(lv_obj_t *obj, int y)
 {
@@ -119,6 +154,7 @@ lv_obj_t *screen_mainmenu_create(void)
         hf_menu_item_place(&items[i], i * UI_MENU_ROW_STEP, i + 1);
         lv_obj_set_style_outline_width(items[i].row, 0, LV_STATE_CHECKED);
         rows[i] = items[i].row;
+        if (entries[i].page == SCREEN_STREETPASS) create_unread_badge(rows[i]);
     }
     lv_obj_t *brief = hf_panel(root, 152, 392, 196, 122, 224);
     title = hf_label_unclipped(brief, 15, 10, 162, UI_FONT_HEAD, "");
