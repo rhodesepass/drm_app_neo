@@ -61,21 +61,22 @@ void settings_set_usb_mode(usb_mode_t usb_mode){
 
 }
 
-static void settings_save(settings_t *settings){
-    FILE *f = fopen(SETTINGS_FILE_PATH, "wb");
+bool settings_save_locked(settings_t *settings){
+    const char *tmp = SETTINGS_FILE_PATH ".tmp";
+    FILE *f = fopen(tmp, "wb");
     if (!f) {
         log_error("Failed to open settings file for writing");
-        return;
+        return false;
     }
     settings->magic = SETTINGS_MAGIC;
     settings->version = SETTINGS_VERSION;
-    if (fwrite(settings, SETTINGS_LENGTH, 1, f) != 1) {
+    bool written = fwrite(settings, SETTINGS_LENGTH, 1, f) == 1;
+    if (fclose(f) || !written || rename(tmp, SETTINGS_FILE_PATH)) {
+        remove(tmp);
         log_error("Failed to write settings");
+        return false;
     }
-    fclose(f);
-
-    log_info("setting saved!");
-    // log_settings(settings);
+    return true;
 }
 
 void settings_init(settings_t *settings){
@@ -114,7 +115,7 @@ void settings_init(settings_t *settings){
     settings->ctrl_word.no_overlay_block = 0;
     settings->theme_id = 0;
     pthread_mutex_init(&settings->mtx, NULL);
-    settings_save(settings);
+    settings_save_locked(settings);
     return;
     
 }
@@ -131,8 +132,10 @@ void settings_unlock(settings_t *settings){
 }
 
 void settings_update(settings_t *settings){
-    settings_save(settings);
+    settings_lock(settings);
+    settings_save_locked(settings);
     settings_set_brightness(settings->brightness);
+    settings_unlock(settings);
 }
 
 

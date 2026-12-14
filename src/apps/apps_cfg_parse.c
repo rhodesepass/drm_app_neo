@@ -11,6 +11,9 @@
 #include <dirent.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 
 static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_source_t source,int index);
@@ -25,20 +28,16 @@ int apps_cfg_try_load(apps_t *apps,app_entry_t* app,char * app_dir,app_source_t 
 static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_source_t source,int index){
     if (!app || !app_dir) return -1;
 
-    // 初始化条目
     memset(app, 0, sizeof(*app));
     app->pid = -1;
     app->source = source;
     app->index = index;
 
-    // 保存应用目录
     safe_strcpy(app->app_dir, sizeof(app->app_dir), app_dir);
 
-    // 构建配置文件路径
     char config_path[256];
     join_path(config_path, sizeof(config_path), app_dir, APPS_CONFIG_FILENAME);
 
-    // 读取配置文件
     size_t json_len = 0;
     char* buf = read_file_all(config_path, &json_len);
     if (!buf) {
@@ -116,9 +115,13 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
         return -1;
     }
 
-    // 添加执行权限
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+    /* chmod on an unchanged lower file triggers OverlayFS copy-up. */
+    if (access(app->executable_path, X_OK) != 0) {
+#else
     if (chmod(app->executable_path, 0755) != 0) {
-        parse_log_file(apps->parse_log_f, app_dir, "添加执行权限失败", PARSE_LOG_ERROR);
+#endif
+        parse_log_file(apps->parse_log_f, app_dir, "应用入口不可执行", PARSE_LOG_ERROR);
         cJSON_Delete(json);
         return -1;
     }
@@ -147,53 +150,9 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
         return -1;
     }
 
-    // 解析screen
-    bool screen_match_this_build = false;
-
-    cJSON* screens_obj = cJSON_GetObjectItem(json, "screens");
-    if (screens_obj && cJSON_IsArray(screens_obj)) {
-        for(int i = 0; i < cJSON_GetArraySize(screens_obj); i++){
-            cJSON* screen_obj = cJSON_GetArrayItem(screens_obj, i);
-            if (screen_obj && cJSON_IsString(screen_obj)) {
-#ifdef USE_360_640_SCREEN
-                if (strcmp(screen_obj->valuestring, "360x640") == 0) {
-                    screen_match_this_build = true;
-                }
-#endif
-#ifdef USE_480_854_SCREEN
-                if (strcmp(screen_obj->valuestring, "480x854") == 0) {
-                    screen_match_this_build = true;
-                }
-#endif
-#ifdef USE_720_1280_SCREEN
-                if (strcmp(screen_obj->valuestring, "720x1280") == 0) {
-                    screen_match_this_build = true;
-                }
-#endif
-            }
-            else{
-                parse_log_file(apps->parse_log_f, app_dir, "screens 数组元素不合法", PARSE_LOG_ERROR);
-                cJSON_Delete(json);
-                return -1;
-            }
-        }
-    }
-    else{
-        parse_log_file(apps->parse_log_f, app_dir, "缺少字段 screens", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
-        return -1;
-    }
-    if (!screen_match_this_build) {
-        parse_log_file(apps->parse_log_f, app_dir, "此应用screen不兼容当前固件配置", PARSE_LOG_ERROR);
-        cJSON_Delete(json);
-        return -1;
-    }
-
-
-    // 解析描述
     const char* desc = json_get_string(json, "description");
     safe_strcpy(app->description, sizeof(app->description),
-                desc ? desc : "(无描述)");
+                desc && *desc ? desc : "(无描述)");
     
 
 
@@ -228,7 +187,48 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
     return 0;
 }
 
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+static int scan_catalog(apps_t *apps, app_source_t source)
+{
+    size_t len = 0;
+    char *buf = read_file_all("/run/epass-packages/catalog.json", &len);
+    if (!buf) return -1;
+    cJSON *catalog = cJSON_Parse(buf);
+    free(buf);
+    cJSON *items = cJSON_GetObjectItem(catalog, "items");
+    if (!cJSON_IsArray(items)) { cJSON_Delete(catalog); return -1; }
+    int errors = 0;
+    cJSON *row;
+    cJSON_ArrayForEach(row, items) {
+        const char *kind = json_get_string(row, "kind");
+        const char *store = json_get_string(row, "source");
+        char *path = cJSON_GetStringValue(cJSON_GetObjectItem(row, "path"));
+        if (!kind || strcmp(kind, "app") || !store || !path ||
+            !cJSON_IsTrue(cJSON_GetObjectItem(row, "selected"))) continue;
+        bool sd = !strcmp(store, "sd") || !strcmp(store, "manual-sd");
+        if (sd != (source == APP_SOURCE_SD)) continue;
+        if (apps->app_count >= APPS_MAX) { errors++; break; }
+        app_entry_t *app = &apps->apps[apps->app_count];
+        if (apps_cfg_try_load(apps, app, path, source, apps->app_count)) { errors++; continue; }
+        const char *id = json_get_string(row, "id");
+        if (id && *id && strlen(id) < sizeof(app->package_id) &&
+            (!strcmp(store, "nand") || !strcmp(store, "sd")))
+            strcpy(app->package_id, id);
+        app->manual_install = !strcmp(store, "manual-nand") || !strcmp(store, "manual-sd");
+        apps->app_count++;
+    }
+    cJSON_Delete(catalog);
+    return errors;
+}
+#endif
+
 int apps_cfg_scan(apps_t *apps,char* dirpath,app_source_t source){
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+    int scanned = scan_catalog(apps, source);
+    if (source == APP_SOURCE_NAND) apps->catalog_available = scanned >= 0;
+    if (scanned >= 0) return scanned;
+    if (source == APP_SOURCE_NAND) dirpath = "/rom/usr/lib/epass/apps/";
+#endif
     int error_cnt = 0;
     char path[128];
     DIR *dir = opendir(dirpath);

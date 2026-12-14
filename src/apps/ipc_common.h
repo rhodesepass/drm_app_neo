@@ -204,7 +204,8 @@ typedef enum {
     IPC_REQ_SPINE_INTERACT = 21,
     IPC_REQ_SPINE_STATUS = 22,
 
-    IPC_REQ_MAX = 23,
+    IPC_REQ_MENU_SETTINGS = 23,
+    IPC_REQ_MAX = 24,
 } ipc_req_type_t;
 
 typedef struct {
@@ -224,6 +225,7 @@ typedef struct {
         ipc_req_uix_confirm_start_data_t uix_confirm_start;
         ipc_req_uix_usb_select_start_data_t uix_usb_select_start;
         ipc_req_uix_session_data_t uix_session;
+        struct { uint8_t field, value; } menu_settings;
     };
 } ipc_req_t;
 
@@ -253,6 +255,7 @@ typedef struct {
         ipc_resp_uix_session_start_data_t uix_session_start;
         ipc_resp_uix_session_poll_data_t uix_session_poll;
         ipc_resp_spine_status_data_t spine_status;
+        uint8_t menu_settings[8];
     };
 } ipc_resp_t;
 

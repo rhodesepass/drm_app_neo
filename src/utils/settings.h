@@ -1,6 +1,7 @@
 #include "ui_enums.h"
 #include "config.h"
 #include <stdint.h>
+#include <stdbool.h>
 #include <pthread.h>
 #pragma once
 
@@ -28,6 +29,7 @@ typedef struct {
 
 void settings_init(settings_t *settings);
 void settings_update(settings_t *settings);
+bool settings_save_locked(settings_t *settings);
 // 只写背光节点，不改设置文件。调节预览用。
 void settings_set_brightness(int brightness);
 void settings_set_usb_mode(usb_mode_t usb_mode);

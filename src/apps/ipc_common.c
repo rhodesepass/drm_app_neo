@@ -43,6 +43,9 @@ size_t calculate_ipc_req_size(ipc_req_type_t type){
         case IPC_REQ_SETTINGS_SET:
             size += sizeof(ipc_settings_data_t);
             break;
+        case IPC_REQ_MENU_SETTINGS:
+            size += sizeof(((ipc_req_t *)0)->menu_settings);
+            break;
         case IPC_REQ_MEDIAPLAYER_GET_VIDEO_PATH:
             // No additional data
             break;
@@ -113,6 +116,9 @@ size_t calculate_ipc_resp_size_by_req(ipc_req_type_t type){
             break;
         case IPC_REQ_SETTINGS_GET:
             size += sizeof(ipc_settings_data_t);
+            break;
+        case IPC_REQ_MENU_SETTINGS:
+            size += sizeof(((ipc_resp_t *)0)->menu_settings);
             break;
         case IPC_REQ_SETTINGS_SET:
             // No additional data
@@ -230,6 +236,9 @@ void ipc_print_req_type(ipc_req_type_t type){
             break;
         case IPC_REQ_SPINE_STATUS:
             log_debug("IPC_REQ_SPINE_STATUS");
+            break;
+        case IPC_REQ_MENU_SETTINGS:
+            log_debug("IPC_REQ_MENU_SETTINGS");
             break;
         default:
             log_debug("IPC_REQ_UNKNOWN (%d)", type);

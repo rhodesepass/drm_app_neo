@@ -31,6 +31,10 @@ typedef struct {
     char executable_path[128];
     // also workdirectory
     char app_dir[128];
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+    char package_id[128];
+    bool manual_install;
+#endif
     app_type_t type;
 
     // background app 专属参数
@@ -52,6 +56,13 @@ typedef struct {
 typedef struct {
     app_entry_t apps[APPS_MAX];
     int app_count;
+    bool order_changed;
+    bool catalog_available;
+    struct {
+        uuid_t uuids[APPS_MAX];
+        size_t count;
+        bool loaded;
+    } autostart;
     pthread_mutex_t scan_lock;
 
     apps_extmap_t extmap;

@@ -1,43 +1,8 @@
 #include "apps/apps.h"
 #include <stdbool.h>
 
-void apps_sort_extension_only_last(apps_t *apps)
+static void apply_order(apps_t *apps, const int *map, int n)
 {
-    if (!apps || apps->app_count <= 0)
-        return;
-
-    int n = apps->app_count;
-    if (n > APPS_MAX)
-        n = APPS_MAX;
-    if (n == 1) {
-        apps->apps[0].index = 0;
-        return;
-    }
-
-    int map[APPS_MAX];
-    int next = 0;
-    for (int i = 0; i < n; i++) {
-        if (apps->apps[i].type != APP_TYPE_FOREGROUND_EXTENSION_ONLY)
-            map[i] = next++;
-    }
-    for (int i = 0; i < n; i++) {
-        if (apps->apps[i].type == APP_TYPE_FOREGROUND_EXTENSION_ONLY)
-            map[i] = next++;
-    }
-
-    bool sorted = true;
-    for (int i = 0; i < n; i++) {
-        if (map[i] != i) {
-            sorted = false;
-            break;
-        }
-    }
-    if (sorted) {
-        for (int i = 0; i < n; i++)
-            apps->apps[i].index = i;
-        return;
-    }
-
     bool done[APPS_MAX] = {false};
     for (int i = 0; i < n; i++) {
         if (done[i] || map[i] == i) {
@@ -66,4 +31,81 @@ void apps_sort_extension_only_last(apps_t *apps)
             apps->extmap.extmap[i].app = &apps->apps[map[old_idx]];
         }
     }
+}
+
+void apps_sort_extension_only_last(apps_t *apps)
+{
+    if (!apps || apps->app_count <= 0) return;
+    int n = apps->app_count > APPS_MAX ? APPS_MAX : apps->app_count;
+    int map[APPS_MAX], next = 0;
+    for (int extension_only = 0; extension_only <= 1; ++extension_only)
+        for (int i = 0; i < n; ++i)
+            if ((apps->apps[i].type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) == extension_only)
+                map[i] = next++;
+    apply_order(apps, map, n);
+}
+
+bool apps_move(apps_t *apps, int from, int to, const uuid_t *expected)
+{
+    pthread_mutex_lock(&apps->scan_lock);
+    int n = apps->app_count;
+    bool ok = from >= 0 && to >= 0 && from < n && to < n &&
+              (from - to == 1 || to - from == 1) &&
+              uuid_compare(expected, &apps->apps[from].uuid) &&
+              (apps->apps[from].type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) ==
+              (apps->apps[to].type == APP_TYPE_FOREGROUND_EXTENSION_ONLY);
+    if (ok) {
+        int map[APPS_MAX];
+        for (int i = 0; i < n; ++i) map[i] = i;
+        map[from] = to;
+        map[to] = from;
+        apply_order(apps, map, n);
+        apps->order_changed = true;
+    }
+    pthread_mutex_unlock(&apps->scan_lock);
+    return ok;
+}
+
+void apps_order_load(apps_t *apps)
+{
+    FILE *file = fopen(APPS_ORDER_FILE, "r");
+    if (!file) return;
+    int map[APPS_MAX], n = apps->app_count, next = 0;
+    for (int i = 0; i < n; ++i) map[i] = -1;
+    char line[64];
+    while (next < n && fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        uuid_t uuid;
+        if (uuid_parse(line, &uuid)) continue;
+        for (int i = 0; i < n; ++i) {
+            if (map[i] >= 0 || !uuid_compare(&uuid, &apps->apps[i].uuid)) continue;
+            map[i] = next++;
+            break;
+        }
+    }
+    fclose(file);
+    for (int i = 0; i < n; ++i)
+        if (map[i] < 0) map[i] = next++;
+    apply_order(apps, map, n);
+}
+
+bool apps_order_save(apps_t *apps)
+{
+    if (!apps->order_changed) return true;
+    const char *temp = APPS_ORDER_FILE ".tmp";
+    FILE *file = fopen(temp, "w");
+    if (!file) return false;
+    bool ok = true;
+    for (int i = 0; i < apps->app_count && ok; ++i) {
+        char uuid[37];
+        uuid_format(&apps->apps[i].uuid, uuid);
+        ok = fprintf(file, "%s\n", uuid) > 0;
+    }
+    if (fclose(file)) ok = false;
+    if (ok && !rename(temp, APPS_ORDER_FILE)) {
+        apps->order_changed = false;
+        return true;
+    }
+    remove(temp);
+    return false;
 }

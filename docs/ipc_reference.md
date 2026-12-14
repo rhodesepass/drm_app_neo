@@ -79,7 +79,10 @@ typedef struct {
 | # | 请求 | 请求数据 | 响应数据 | 说明 |
 |---|---|---|---|---|
 | 8 | `IPC_REQ_SETTINGS_GET` | 空 | brightness/switch_interval/switch_mode/usb_mode/ctrl_word | 加锁读 `g_settings` |
-| 9 | `IPC_REQ_SETTINGS_SET` | 同上 | 空 | 加锁写 + 落盘；`usb_mode` 字段仅保留占位落盘，**已不再触发 usbctl**（USB 归 `usb_aio_handler` 接管） |
+| 9 | `IPC_REQ_SETTINGS_SET` | 同上 | 空 | 加锁写入并落盘。`usb_mode` 仅占位，连接由 `usb_aio_handler` 接管。 |
+| 23 | `IPC_REQ_MENU_SETTINGS` | 两字节 field、value | 8 字节当前设置 | Next 主界面处理，field 为 255 表示只读，其他值只更新对应一项 |
+
+IPC 23 的字段按响应中的字节下标编号。0 为亮度（1～9），1 为主题（0 深色，1 孤星），2 为跳过入场，3 为隐藏信息层，4 为切换模式（0 顺序，1 随机，2 手动），5 为切换间隔（0～4 对应 1、3、5、10、30 分钟），6 为低电量自动关机，7 为下次启动画面（0 Logo，1 标准，2 日志，读取未知时返回 255）。开关用 0 和 1。写入无效返回 INVALID_REQUEST，保存失败返回 STATE_CONFLICT。启动画面经 BMC 保存，其他选项由主界面写入设置文件。
 
 ### MediaPlayer 子模块
 

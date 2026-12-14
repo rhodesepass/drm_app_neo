@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ui_screens/ui_services.h>
+#include <ui_screens/ui_backend.h>
 #include <ui/ipc_helper.h>
 #include <ui/uix_session.h>
 #include <utils/log.h>
@@ -189,6 +190,11 @@ inline static int handle_apps_reload_list(apps_t *apps, ipc_req_t *req, ipc_resp
         resp->type = IPC_RESP_OK;
         return calculate_ipc_resp_size_by_req(req->type);
     }
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && !defined(_WIN32)
+    /* A package commit may itself be waiting for this IPC acknowledgement. */
+    if (system("/rom/usr/bin/epass-packages try-refresh") != 0)
+        log_warn("cannot refresh package catalog");
+#endif
     // 应用列表由 LVGL 线程读取,重扫也必须在该线程做。投递一个 helper 请求过去,
     // 由 ui_ipc_helper_timer_cb 在 LVGL 线程内 apps_reload + 重建应用列表屏。
     ui_ipc_helper_req_t* helper_req = (ui_ipc_helper_req_t*)malloc(sizeof(ui_ipc_helper_req_t));
@@ -208,6 +214,57 @@ inline static int handle_apps_reload_list(apps_t *apps, ipc_req_t *req, ipc_resp
 // =========================================
 // Settings 子模块 处理方法
 // =========================================
+#if !EPASS_PLATFORM_F1C
+static int handle_menu_settings(const ipc_req_t *req, ipc_resp_t *resp)
+{
+    enum { BRIGHTNESS, THEME, SKIP_INTRO, HIDE_OVERLAY, MODE, INTERVAL, LOW_BATTERY, BOOT, READ = 255 };
+    static const uint8_t maximum[] = {9, 1, 1, 1, 2, 4, 1, 2};
+    unsigned field = req->menu_settings.field, value = req->menu_settings.value;
+    if (field != READ && (field >= sizeof(maximum) || value > maximum[field] ||
+                          (field == BRIGHTNESS && !value))) {
+        resp->type = IPC_RESP_ERROR_INVALID_REQUEST;
+        return sizeof(resp->type);
+    }
+    resp->type = IPC_RESP_ERROR_STATE_CONFLICT;
+    if (field == BOOT && !ui_backend_boot_mode_save(value)) return sizeof(resp->type);
+    int boot = ui_backend_boot_mode_last_saved();
+    if (boot < 0) boot = ui_backend_boot_mode_active();
+    settings_t *s = &g_settings;
+    settings_lock(s);
+    if (field < BOOT) {
+        uint8_t before[SETTINGS_LENGTH];
+        memcpy(before, s, sizeof(before));
+        switch (field) {
+        case BRIGHTNESS: s->brightness = value; break;
+        case THEME: s->theme_id = value; break;
+        case SKIP_INTRO: s->ctrl_word.no_intro_block = value; break;
+        case HIDE_OVERLAY: s->ctrl_word.no_overlay_block = value; break;
+        case MODE: s->switch_mode = (sw_mode_t)value; break;
+        case INTERVAL: s->switch_interval = (sw_interval_t)value; break;
+        case LOW_BATTERY: s->ctrl_word.lowbat_trip = value; break;
+        }
+        if (!settings_save_locked(s)) {
+            memcpy(s, before, sizeof(before));
+            settings_unlock(s);
+            return sizeof(resp->type);
+        }
+        if (field == BRIGHTNESS) settings_set_brightness(value);
+    }
+    uint8_t *out = resp->menu_settings;
+    out[BRIGHTNESS] = s->brightness;
+    out[THEME] = s->theme_id;
+    out[SKIP_INTRO] = s->ctrl_word.no_intro_block;
+    out[HIDE_OVERLAY] = s->ctrl_word.no_overlay_block;
+    out[MODE] = s->switch_mode;
+    out[INTERVAL] = s->switch_interval;
+    out[LOW_BATTERY] = s->ctrl_word.lowbat_trip;
+    out[BOOT] = boot < 0 ? 255 : boot;
+    settings_unlock(s);
+    resp->type = IPC_RESP_OK;
+    return calculate_ipc_resp_size_by_req(IPC_REQ_MENU_SETTINGS);
+}
+#endif
+
 inline static int handle_settings_get(ipc_req_t *req, ipc_resp_t *resp){
     settings_lock(&g_settings);
     resp->settings.brightness = g_settings.brightness;
@@ -640,6 +697,10 @@ int apps_ipc_handler(apps_t *apps, uint8_t* rxbuf, size_t rxlen,uint8_t* txbuf, 
             return handle_prts_reload_assets(apps, req, resp);
         case IPC_REQ_SETTINGS_GET:
             return handle_settings_get(req, resp);
+#if !EPASS_PLATFORM_F1C
+        case IPC_REQ_MENU_SETTINGS:
+            return handle_menu_settings(req, resp);
+#endif
         case IPC_REQ_SETTINGS_SET:
             return handle_settings_set(req, resp);
         case IPC_REQ_MEDIAPLAYER_GET_VIDEO_PATH:

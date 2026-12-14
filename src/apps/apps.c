@@ -44,6 +44,8 @@ int apps_init(apps_t *apps, prts_t *prts) {
     log_info("==> Apps Initializing...");
     apps_extmap_init(&apps->extmap);
     apps->app_count = 0;
+    apps->order_changed = false;
+    apps->catalog_available = true;
     apps->prts = prts;
     pthread_mutex_init(&apps->scan_lock, NULL);
 
@@ -55,6 +57,7 @@ int apps_init(apps_t *apps, prts_t *prts) {
     // SD 热插拔:无条件两边都扫,目录打不开时 apps_cfg_scan 返回 0 是安全空操作。
     int errcnt = apps_cfg_scan(apps, APPS_DIR, APP_SOURCE_NAND);
     errcnt += apps_cfg_scan(apps, APPS_DIR_SD, APP_SOURCE_SD);
+    apps_order_load(apps);
     apps_sort_extension_only_last(apps);
 
     if (errcnt != 0) {
@@ -87,6 +90,8 @@ int apps_init(apps_t *apps, prts_t *prts) {
 
 int apps_reload(apps_t *apps) {
     pthread_mutex_lock(&apps->scan_lock);
+    if (!apps_order_save(apps))
+        log_warn("apps_reload: failed to save app order");
     // 重扫会重建整个 apps[] 数组,运行中的后台应用 pid 会被清掉,导致
     // bg_app_check_timer 追踪不到、退出时无法 kill。先按 uuid 快照旧 pid,重扫后回填。
     struct { uuid_t uuid; int pid; } bg_snapshot[APPS_MAX];
@@ -107,6 +112,7 @@ int apps_reload(apps_t *apps) {
     // 目录打不开(SD 未插/已拔)时 apps_cfg_scan 返回 0,是安全的空操作。
     int errcnt = apps_cfg_scan(apps, APPS_DIR, APP_SOURCE_NAND);
     errcnt += apps_cfg_scan(apps, APPS_DIR_SD, APP_SOURCE_SD);
+    apps_order_load(apps);
     apps_sort_extension_only_last(apps);
 
     for (int i = 0; i < apps->app_count; i++) {
@@ -394,22 +400,25 @@ int apps_try_launch_by_index(apps_t *apps, int index) {
     return -1;
 }
 
+bool apps_start_background(app_entry_t *app)
+{
+    if (app->type != APP_TYPE_BACKGROUND) return false;
+    if (app->pid > 0) return true;
+    int pid = launch_app_background(path_basename(app->executable_path), app->app_dir, NULL);
+    if (pid <= 0) {
+        log_error("failed to launch app background: %s", app->executable_path);
+        return false;
+    }
+    app->pid = pid;
+    return true;
+}
+
 int apps_toggle_bg_app_by_index(apps_t *apps, int index) {
     if (index < 0 || index >= apps->app_count)
         return -1;
     app_entry_t *app = &apps->apps[index];
     if (app->type != APP_TYPE_BACKGROUND)
         return -1;
-    if (app->pid == -1) {
-        int pid = launch_app_background(path_basename(app->executable_path), app->app_dir, NULL);
-        if (pid > 0) {
-            app->pid = pid;
-            return 0;
-        } else {
-            log_error("failed to launch app background: %s", app->executable_path);
-            return -1;
-        }
-    } else {
-        return kill_app_background(app->pid);
-    }
+    if (app->pid <= 0) return apps_start_background(app) ? 0 : -1;
+    return kill_app_background(app->pid);
 }

@@ -3,12 +3,15 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void init_app(app_entry_t *e, int idx, const char *name, app_type_t type, int pid)
 {
     memset(e, 0, sizeof(*e));
     e->index = idx;
+    e->uuid.data[0] = (uint8_t)idx;
     snprintf(e->app_name, sizeof(e->app_name), "%s", name);
     e->type = type;
     e->pid = pid;
@@ -139,12 +142,44 @@ static void check_interleaved_and_extmap(void)
            found->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY);
 }
 
+static void check_move_and_reload(void)
+{
+    char previous[4096];
+    assert(getcwd(previous, sizeof(previous)));
+    char tmp[] = "/tmp/epass-app-order-XXXXXX";
+    assert(mkdtemp(tmp) && chdir(tmp) == 0);
+
+    apps_t apps = {.app_count = 3};
+    assert(pthread_mutex_init(&apps.scan_lock, NULL) == 0);
+    init_app(&apps.apps[0], 0, "fg", APP_TYPE_FOREGROUND, -1);
+    init_app(&apps.apps[1], 1, "bg", APP_TYPE_BACKGROUND, 42);
+    init_app(&apps.apps[2], 2, "viewer", APP_TYPE_FOREGROUND_EXTENSION_ONLY, -1);
+    apps_extmap_add(&apps.extmap, ".txt", &apps.apps[0]);
+    uuid_t foreground = apps.apps[0].uuid;
+    assert(!apps_move(&apps, 1, 0, &foreground));
+    assert(apps_move(&apps, 0, 1, &foreground));
+    assert(!apps_move(&apps, 1, 2, &foreground));
+    assert(apps.apps[0].pid == 42 && apps.apps[0].index == 0);
+    app_entry_t *handler = NULL;
+    assert(apps_extmap_get(&apps.extmap, ".txt", &handler) == 0 && handler == &apps.apps[1]);
+    assert(apps_order_save(&apps));
+    assert(apps_move(&apps, 1, 0, &foreground));
+    apps_order_load(&apps);
+    apps_sort_extension_only_last(&apps);
+    assert(!strcmp(apps.apps[0].app_name, "bg") && apps.apps[0].pid == 42);
+    assert(!strcmp(apps.apps[1].app_name, "fg") && !strcmp(apps.apps[2].app_name, "viewer"));
+    assert(apps_extmap_get(&apps.extmap, ".txt", &handler) == 0 && handler == &apps.apps[1]);
+    pthread_mutex_destroy(&apps.scan_lock);
+    assert(unlink(APPS_ORDER_FILE) == 0 && chdir(previous) == 0 && rmdir(tmp) == 0);
+}
+
 int main(void)
 {
     check_empty_and_single();
     check_all_normal_and_all_ext();
     check_already_sorted();
     check_interleaved_and_extmap();
-    puts("PASS: apps_sort_extension_only_last 稳定排序、索引与 extmap 指针同步");
+    check_move_and_reload();
+    puts("PASS: 应用稳定排序、移动与落盘，维持索引、后台 PID 和文件关联");
     return 0;
 }
