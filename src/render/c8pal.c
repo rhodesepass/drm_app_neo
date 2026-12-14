@@ -101,9 +101,14 @@ void c8pal_write_range(int base, const uint32_t* colors, int n)
     memcpy(&s_shadow[base], colors, (size_t)n * sizeof(uint32_t));
 }
 
-bool c8pal_commit(void)
+void c8pal_reset_opaque_cache(void)
 {
     memset(s_lut_op, 0xFF, sizeof(s_lut_op));
+}
+
+bool c8pal_commit(void)
+{
+    c8pal_reset_opaque_cache();
     memset(s_lut_tr, 0xFF, sizeof(s_lut_tr));
     return drm_warpper_set_palette(s_dw, s_shadow) == 0;
 }

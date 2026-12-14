@@ -71,8 +71,12 @@ overlay 层用于在 VIDEO 之上 UI之下绘制“过渡动画（transition）�
 
 opinfo 有两个绘制后端（都在 `src/overlay/opinfo.c`）：
 
-- `arknights` → 专用实现（`overlay_opinfo_show_arknights`，手写 worker 状态机，
-  模板/坐标/帧数直接对 `config.h` 的 `OVERLAY_ARKNIGHTS_*` / `OVERLAY_ANIMATION_OPINFO_*` 宏）
+- `arknights` → `show_arknights` 准备竖排装饰和条码，`ark_draw` 按单调时钟绘制 3 秒扫描入场。
+  边栏增量展开，信息区先在局部画布上合成扫光、标志和文字。结束后只更新右上角箭头。
+  菜单归还前景时按暂停时间重建同一帧，再继续计时。
+  切换干员时，`overlay_opinfo_start_exit` 解除旧素材引用，worker 在原有 500 ms 窗口内擦除可见内容。
+  菜单接管后立即放弃擦除。下一次转场前用 `overlay_opinfo_finish_exit` 收尾，防止迟到的绘制覆盖新前景。
+  两档分辨率均由 `check_foreground` 覆盖。
 - `image` / `custom` → **元素引擎**：解析阶段翻译成"元素列表"（`olopinfo_element_t[]`），
   由同一个 worker 状态机驱动：
   - `image`  → 1 个静态 image 元素（`overlay_opinfo_build_image_elements`）

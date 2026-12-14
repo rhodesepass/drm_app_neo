@@ -7,12 +7,13 @@
 - JSON 解析/校验：`src/prts/operators.c`（`parse_custom_element`）
 - 覆盖全部 type/animation 的真实示例：`testdata/opinfo_custom/epconfig.json`
 
-三种 `overlay.type` 最终都被翻译成同一张「元素列表」，由同一个 worker 状态机驱动：
+各类 `overlay.type` 的绘制方式见下表。只有 `image` 和 `custom` 共用元素引擎。
 
 | type | 来源 |
 |---|---|
 | `image` | 1 个静态 image 元素 |
-| `arknights` | 固件内置预设列表（`overlay_opinfo_build_arknights_elements`，素材不可编辑） |
+| `arknights` | 内置通行证，`appear_time` 到达后播放 3 秒扫描入场，切换干员时用 0.5 秒退场。主题色、文字与图标取自 `options` |
+| `spine` | [Spine 动画](spine_overlay.md) |
 | `custom` | 本文档描述的 `elements[]` 直接映射 |
 
 ---

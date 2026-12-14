@@ -185,3 +185,7 @@ void overlay_opinfo_free_elements(olopinfo_params_t* params);
 void overlay_opinfo_show(overlay_t *overlay, olopinfo_params_t *params);
 bool overlay_opinfo_restore_locked(overlay_t *overlay);
 void overlay_opinfo_forget_locked(overlay_t *overlay);
+
+// 返回 true 后即可卸载旧素材。新转场接管共享前景之前必须结束尚在运行的退场。
+bool overlay_opinfo_start_exit(overlay_t *overlay);
+void overlay_opinfo_finish_exit(overlay_t *overlay);

@@ -42,6 +42,9 @@ typedef struct {
     char icon_path[128];
     display_type_t disp_type;
     prts_source_t source;
+#if PRTS_INDEXED
+    char dir_name[256];
+#endif
     
     prts_video_t intro_video;
     prts_video_t loop_video;
@@ -118,6 +121,6 @@ void prts_hold_playback(prts_t* prts);
 void prts_resume_playback(prts_t* prts);
 
 // 把 from 处干员移动到 to 处(仅改内存)。由 UI 线程在干员列表排序时直接调用。
-void prts_move_operator(prts_t* prts, int from, int to);
+bool prts_move_operator(prts_t* prts, int from, int to, const uuid_t *expected, bool sd);
 // 把当前 operators[] 顺序按 UUID 写入 PRTS_ORDER_FILE。排序退出时调用一次落盘。
 void prts_order_save(prts_t* prts);

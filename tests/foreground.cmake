@@ -23,10 +23,27 @@ target_compile_options(test_ui_palette PRIVATE -UNDEBUG)
 target_include_directories(test_ui_palette PRIVATE src)
 target_link_libraries(test_ui_palette PRIVATE lvgl ${PNG_LIBRARIES} ${FREETYPE_LIBRARIES} m)
 
+function(add_opinfo_scan_test name screen)
+  add_executable(${name} EXCLUDE_FROM_ALL tests/test_opinfo_scan.c
+    src/render/c8pal.c src/render/fbdraw.c src/utils/cacheassets.c src/utils/code128.c
+    src/utils/log.c src/utils/misc.c src/ui/font_registry.c)
+  target_compile_definitions(${name} PRIVATE APP_RELEASE EPASS_PC_TARGET ${screen}
+    FONT_REGISTRY_DIR="${FONT_DIR}" ASSET_DIR="${ASSETS_DIR}")
+  target_compile_options(${name} PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+  target_link_options(${name} PRIVATE -Wl,--gc-sections)
+  target_include_directories(${name} PRIVATE ${LIBDRM_INCLUDE_DIRS} ${FREETYPE_INCLUDE_DIRS})
+  target_link_libraries(${name} PRIVATE lvgl ${PNG_LIBRARIES} ${FREETYPE_LIBRARIES} m)
+endfunction()
+
+add_opinfo_scan_test(test_opinfo_360 USE_360_640_SCREEN)
+add_opinfo_scan_test(test_opinfo_720 USE_720_1280_SCREEN)
+
 add_custom_target(check_foreground
+  COMMAND $<TARGET_FILE:test_opinfo_360>
+  COMMAND $<TARGET_FILE:test_opinfo_720>
   COMMAND $<TARGET_FILE:test_ui_palette>
   COMMAND $<TARGET_FILE:test_touch_feedback>
   COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_foreground.py"
           "$<TARGET_FILE:test_foreground>" "${spine38_SOURCE_DIR}/examples/vine/export"
-  DEPENDS test_ui_palette test_touch_feedback test_foreground
+  DEPENDS test_ui_palette test_touch_feedback test_foreground test_opinfo_360 test_opinfo_720
   VERBATIM USES_TERMINAL)

@@ -29,6 +29,9 @@ uint32_t c8pal_color(uint8_t idx);
 // ARGB8888 -> 最近索引(双 LUT lazy 填充; a<8 直接落透明项)
 uint8_t c8pal_index(uint32_t argb);
 
+// RGB555 每桶以首次命中的颜色为准。重建同一画面时可重置，不触碰硬件调色板。
+void c8pal_reset_opaque_cache(void);
+
 // 精确匹配:shadow 表里找这个颜色(逐位相等),没有返回 -1。
 // 给"已知颜色一定在表里"的专用路径用(如 theme ramp 层级定位),
 // 绕过 LUT 的 alpha 16 桶分辨率限制

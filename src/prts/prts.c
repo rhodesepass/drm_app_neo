@@ -261,6 +261,7 @@ static void switch_operator_secound_stage(void* userdata,bool is_last){
     prts_t* prts = data->prts;
     prts_operator_entry_t *target_operator = data->operator;
     free(data);
+    overlay_opinfo_finish_exit(prts->overlay);
     size_t overlay_area = 0;
     const oltr_params_t *images[] = { &target_operator->transition_in, &target_operator->transition_loop };
     for(size_t i = 0; i < sizeof(images) / sizeof(images[0]); ++i){
@@ -338,7 +339,7 @@ static bool switch_operator(prts_t* prts,int target_index){
         prts->operator_index = target_index;
         prts->has_switched = true;
     } else {
-        overlay_abort(prts->overlay);
+        if(!overlay_opinfo_start_exit(prts->overlay)) overlay_abort(prts->overlay);
         if(curr_operator) overlay_opinfo_free_image(&curr_operator->opinfo_params);
         if(curr_operator && curr_operator != target_operator){
             overlay_transition_free_image(&curr_operator->transition_in);
@@ -458,12 +459,14 @@ static void prts_order_apply(prts_t* prts, FILE *f){
 }
 
 // 把 from 处的干员移动到 to 处(列表拖动)。仅改内存，不落盘(逐格移动，落盘留到排序退出)。
-void prts_move_operator(prts_t* prts, int from, int to){
+bool prts_move_operator(prts_t* prts, int from, int to, const uuid_t *expected, bool sd){
     pthread_mutex_lock(&prts->catalog_lock);
     if (from < 0 || from >= prts->operator_count || to < 0 ||
-        to >= prts->operator_count || from == to) {
+        to >= prts->operator_count || from == to ||
+        !uuid_compare(expected, &prts->operators[from]->uuid) ||
+        sd != (prts->operators[from]->source == PRTS_SOURCE_SD)) {
         pthread_mutex_unlock(&prts->catalog_lock);
-        return;
+        return false;
     }
 
     atomic_store(&prts->is_auto_switch_blocked, 1);
@@ -493,6 +496,7 @@ void prts_move_operator(prts_t* prts, int from, int to){
 
     atomic_store(&prts->is_auto_switch_blocked, 0);
     pthread_mutex_unlock(&prts->catalog_lock);
+    return true;
 }
 
 static void free_operator(prts_operator_entry_t *entry)

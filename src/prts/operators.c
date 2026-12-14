@@ -719,6 +719,7 @@ int prts_operators_from_index(prts_t *prts, cJSON *root, prts_operator_found_cb 
         cJSON *config = cJSON_GetObjectItemCaseSensitive(record, "config");
         if (!storage || (strcmp(storage, "nand") && strcmp(storage, "sd")) ||
             !name || !*name || *name == '.' || strchr(name, '/') || strchr(name, '\\') ||
+            strlen(name) >= sizeof(((prts_operator_entry_t *)0)->dir_name) ||
             !cJSON_IsObject(config)) { ++errors; continue; }
         prts_source_t source = !strcmp(storage, "sd") ? PRTS_SOURCE_SD : PRTS_SOURCE_NAND;
         char path[512];
@@ -732,6 +733,7 @@ int prts_operators_from_index(prts_t *prts, cJSON *root, prts_operator_found_cb 
             ++errors;
             continue;
         }
+        strcpy(entry->dir_name, name);
         prts->operators[prts->operator_count++] = entry;
         if (found) found(prts, entry, user);
     }

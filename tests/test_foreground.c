@@ -190,7 +190,25 @@ static void check_arknights(void)
     observe(check_ark_pixels);
     assert(leave_menu());
     check_reveal();
+    assert(overlay_opinfo_start_exit(&overlay));
+    assert(!overlay.opinfo);
+    overlay_opinfo_finish_exit(&overlay);
+    assert(!overlay.overlay_timer_handle && !overlay.overlay_used);
+    assert(!on_screen(plane_x, plane_y, plane_alpha));
+
+    overlay_opinfo_show(&overlay, &params);
+    assert(overlay_opinfo_start_exit(&overlay));
+    enter_menu();
+    overlay_opinfo_finish_exit(&overlay);
+    assert(!overlay.overlay_timer_handle);
+    assert(leave_menu());
+    assert(!on_screen(plane_x, plane_y, plane_alpha));
+
+    overlay_opinfo_show(&overlay, &params);
+    enter_menu();
+    assert(!overlay_opinfo_start_exit(&overlay));
     overlay_abort(&overlay);
+    assert(leave_menu());
 }
 
 static void middle_callback(void *stage, bool last)

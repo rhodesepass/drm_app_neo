@@ -275,6 +275,7 @@ static void el_draw_text_rot90(fbdraw_fb_t* fb, const olopinfo_element_t* el, co
             const char* reg_part = space + 1;
 
             int32_t bold_px = fbdraw_text_width(bold_part, font, ls);
+            if(bold_px > base.h) bold_px = base.h;
             int32_t space_gap = S(6);
 
             // Faux bold: 渲染两次，第二次 x+S(1) 偏移加粗笔画
@@ -1017,834 +1018,526 @@ int overlay_opinfo_build_image_elements(olopinfo_params_t* params){
     return 0;
 }
 
-// ============================================================================
-// arknights 专用实现（手搓，不走元素引擎）
-// ============================================================================
+// 内置通行证的各段按同一条 3 秒时间线取样。菜单归还前景和丢帧都可直接重建当前画面。
+enum {
+    ARK_END_MS = OVERLAY_ANIMATION_OPINFO_ARKNIGHTS_DURATION / 1000,
+    ARK_LEFT_W = S(97), ARK_LEFT_H = S(416),
+    ARK_RIGHT_W = S(64), ARK_RIGHT_H = S(446),
+    ARK_X = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X,
+    ARK_Y = OVERLAY_ARKNIGHTS_OPNAME_OFFSET_Y - S(5),
+    ARK_W = OVERLAY_WIDTH - ARK_X, ARK_H = OVERLAY_HEIGHT - ARK_Y,
+    ARK_BAR_W = OVERLAY_ARKNIGHTS_BARCODE_WIDTH,
+    ARK_BAR_H = OVERLAY_ARKNIGHTS_BARCODE_HEIGHT,
+    ARK_ONE = 1024,
+    ARK_LEFT_END = 840, ARK_RIGHT_END = 630,
+    ARK_BARCODE_END = 1440
+};
 
-// 标记这个元素有没有更新过
-typedef struct{
-    unsigned int operator_name : 1 ;
-    unsigned int operator_code : 1 ;
-    unsigned int barcode : 1 ;
-    unsigned int staff_text : 1 ;
-    unsigned int class_icon : 1 ;
-    unsigned int aux_text : 1 ;
-    unsigned int fade_color : 1;
-    unsigned int rhodes:1;
-    unsigned int arrow:1;
-    unsigned int logo_fade:1;
-    unsigned int ak_bar_swipe:1;
-    unsigned int div_line_upper:1;
-    unsigned int div_line_lower:1;
-
-
-} arknights_overlay_update_t;
+#if OVERLAY_USE_C8
+typedef uint8_t ark_pixel_t;
+#else
+typedef uint32_t ark_pixel_t;
+#endif
 
 typedef struct {
-    overlay_t* overlay;
-    olopinfo_params_t* params;
+    overlay_t *overlay;
+    olopinfo_params_t *params;
+    uint64_t start_us, elapsed_us;
+    unsigned exit_generation;
+    int name_w, staff_w, code_length;
+    uint32_t accent;
+    ark_pixel_t ramp[C8PAL_THEME_RAMP_LEVELS + 1];
+    // 竖排字和条码需要旋转，按干员缓存，避免在定时器每次唤醒时重新排版。
+    ark_pixel_t left[ARK_LEFT_H][ARK_LEFT_W];
+    ark_pixel_t right[ARK_RIGHT_H][ARK_RIGHT_W];
+    ark_pixel_t barcode[ARK_BAR_H][ARK_BAR_W];
+} ark_scan_t;
 
-    int curr_frame;
+static ark_scan_t *current_ark;
+// 前景锁保护这块局部画布。先合成再写单缓冲显存，防止扫描线读到清空后的中间帧。
+static ark_pixel_t ark_panel[ARK_H][ARK_W];
 
-    // codepoint index,codepoint count
-    int operator_name_cpidx;
-    int operator_name_cpcnt;
-
-    int operator_code_cpidx;
-    int operator_code_cpcnt;
-
-    int stuff_text_cpidx;
-    int stuff_text_cpcnt;
-
-    int aux_text_cpidx;
-    int aux_text_cpcnt;
-
-    int color_fade_value;
-
-    int logo_fade_value;
-
-    int ak_bar_swipe_bezeir_values[OVERLAY_ANIMATION_OPINFO_AK_BAR_SWIPE_FRAME_COUNT];
-
-    // 复用引擎的 eink 状态枚举（成员定义一致）
-    opinfo_eink_state_t class_icon_state;
-    opinfo_eink_state_t barcode_state;
-
-    int div_line_bezeir_values[OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT];
-
-    int arrow_y_value;
-
-    arknights_overlay_update_t update;
-} arknights_overlay_worker_data_t;
-
-static arknights_overlay_worker_data_t *current_ark;
-static bool redraw_ark;
-
-
-// aux text 会伸进右下角三角。logo 淡入期间三角每帧整段重写，打字机已经落盘的
-// 字会被抹掉且不再补画。字模另存一份 8888，跟 fade、logo 一起合成后再写入。
-// 上沿留 PAD：fbdraw 不裁行框上缘，墨迹会探出 AUX_TEXT 的 y。
-#define AUX_SCRATCH_PAD S(4)
-#define AUX_SCRATCH_X   OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X
-#define AUX_SCRATCH_Y   (OVERLAY_ARKNIGHTS_AUX_TEXT_OFFSET_Y - AUX_SCRATCH_PAD)
-#define AUX_SCRATCH_W   (OVERLAY_WIDTH - AUX_SCRATCH_X)
-#define AUX_SCRATCH_H   (OVERLAY_HEIGHT - AUX_SCRATCH_Y)
-static uint32_t aux_scratch[AUX_SCRATCH_W * AUX_SCRATCH_H];
-
-static void blend_aux_scratch_row(uint32_t *row, int row_x0, int span, int fby, uint8_t *mixed){
-    int sy = fby - AUX_SCRATCH_Y;
-    if(sy < 0 || sy >= AUX_SCRATCH_H) return;
-    const uint32_t *src = aux_scratch + (size_t)sy * AUX_SCRATCH_W;
-    int sx0 = row_x0 - AUX_SCRATCH_X;
-    for(int i = 0; i < span; i++){
-        int sx = sx0 + i;
-        if((unsigned)sx >= (unsigned)AUX_SCRATCH_W) continue;
-        uint32_t p = src[sx];
-        uint8_t a = p >> 24;
-        if(a == 0) continue;
-        fbdraw_blend_over_at(&row[i], (p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF, a);
-        if(mixed) mixed[i] = 1;
-    }
+static int ark_phase(int ms, int begin, int end){
+    if(ms <= begin) return 0;
+    if(ms >= end) return ARK_ONE;
+    return (ms - begin) * ARK_ONE / (end - begin);
 }
 
-// radius 是 360 基准的逻辑单位；物理上每个逻辑像素画成 UI_SCALE×UI_SCALE 的块，
-// 块内共享一个 alpha，保证 720 下渐变的物理尺寸和 360 一致。
-//
-// fade 三角和 logo 在右下角是同一片区域。单 buffer 直绘时如果“先画 fade 再贴 logo”
-// 分两次落盘，扫描线会抓到没有 logo 的中间态闪一下。所以每行先在栈上(cached)把
-// fade + logo + 落在三角里的 aux text 合成出最终像素，再一次 memcpy 进显存：
-// 每个像素每帧只写一次最终值。
-// 三角以外的 logo 像素跳过不画（logo 淡入头几帧三角还没长满时不透明度极低，无感）。
-static void draw_color_fade_and_logo(uint32_t* vaddr,int radius,uint32_t color,
-                                     uint32_t* logo_addr,int logo_w,int logo_h,int logo_opacity){
-    if(radius < 2){
-        return;
+static int ark_out(int p){
+    int rest = ARK_ONE - p;
+    return ARK_ONE - rest * rest / ARK_ONE;
+}
+
+static int ark_scale(int size, int p){
+    return size * p / ARK_ONE;
+}
+
+static fbdraw_fb_t ark_surface(void *pixels, int w, int h){
+    return (fbdraw_fb_t){pixels, w, h, FBDRAW_OVERLAY_FMT};
+}
+
+static fbdraw_fb_t ark_asset(cacheasset_asset_id_t id){
+    uint8_t *pixels;
+    int w, h;
+    cacheassets_get_asset_from_global(id, &w, &h, &pixels);
+    return ark_surface(pixels, w, h);
+}
+
+static void ark_copy(fbdraw_fb_t *to, int x, int y, fbdraw_fb_t from, int sy, int h){
+    if(!from.vaddr || h <= 0) return;
+    fbdraw_rect_t src = {0, sy, from.width, h}, dst = {x, y, from.width, h};
+    fbdraw_copy_rect(&from, to, &src, &dst);
+}
+
+static void ark_box(fbdraw_fb_t *fb, int x, int y, int w, int h, uint32_t color){
+    fbdraw_rect_t r = {x, y, w, h};
+    fbdraw_fill_rect(fb, &r, color);
+}
+
+static int ark_text_width(const char *text, const lv_font_t *font){
+    int width = fbdraw_text_width(text, font, 0) + S(3);
+    return LV_MIN(ARK_W, width);
+}
+
+static void ark_prepare(ark_scan_t *a){
+    const olopinfo_params_t *p = a->params;
+    fbdraw_fb_t left = ark_surface(a->left, ARK_LEFT_W, ARK_LEFT_H);
+    fbdraw_fb_t right = ark_surface(a->right, ARK_RIGHT_W, ARK_RIGHT_H);
+    ark_copy(&left, OVERLAY_ARKNIGHTS_RECT_OFFSET_X, 0, ark_asset(CACHE_ASSETS_TOP_LEFT_RECT), 0, left.height);
+    if(p->rhodes_text[0]){
+        fbdraw_rect_t r = {0, S(5), S(67), OVERLAY_ARKNIGHTS_OPNAME_OFFSET_Y - S(5)};
+        fbdraw_text_rot90(&left, &r, p->rhodes_text, font_get(FONT_DISPLAY, 72), 0xffffffff, 0);
+    }else{
+        ark_copy(&left, 0, 0, ark_asset(CACHE_ASSETS_TOP_LEFT_RHODES), 0, left.height);
     }
-
-    // alpha 只依赖逻辑坐标 x+y，先查表算好，省掉每像素一次除法
-    uint8_t alpha_lut[radius];
-    for(int s = 0; s <= radius - 2; s++){
-        alpha_lut[s] = 255 - (s * 255 / radius);
+    ark_copy(&right, 0, 0, ark_asset(CACHE_ASSETS_TOP_RIGHT_BAR), 0, right.height);
+    if(p->top_right_bar_text[0]){
+        olopinfo_element_t label = {.w = 10, .font_role = FONT_DISPLAY, .font_size = 10,
+            .letter_space = 2, .bold_split = true, .color = 0xffffffff};
+        safe_strcpy(label.text, sizeof(label.text), p->top_right_bar_text);
+        fbdraw_rect_t r = {S(42), S(314), S(10), S(102)};
+        fbdraw_fill_rect(&right, &r, 0xff000000);
+        el_draw_text_rot90(&right, &label, &r);
     }
-
-    const int logo_x0 = OVERLAY_WIDTH - logo_w - S(10);
-    const int logo_y0 = OVERLAY_HEIGHT - logo_h - S(10);
-    const uint32_t rgb = color & 0x00FFFFFF;
-
+    if(p->barcode_text[0]){
+        fbdraw_fb_t fb = ark_surface(a->barcode, ARK_BAR_W, ARK_BAR_H);
+        fbdraw_rect_t r = {0, 0, ARK_BAR_W, ARK_BAR_H};
+        fbdraw_barcode_rot90(&fb, &r, p->barcode_text, font_get(FONT_BODY, 14));
+    }
+    if(p->operator_name[0]) a->name_w = ark_text_width(p->operator_name, font_get(FONT_DISPLAY, 40));
+    if(p->staff_text[0]) a->staff_w = ark_text_width(p->staff_text, font_get(FONT_BODY, 14));
+    a->code_length = lv_text_get_encoded_length(p->operator_code);
+    a->accent = 0xff000000u | p->color;
 #if OVERLAY_USE_C8
-    // fade 渐变的专用量化:通用 LUT 的 alpha 只有 16 桶,32 级 theme ramp 会被
-    // 折半出台阶。这里按 ramp 公式(与 c8pal_pool_add_ramp 一致)精确定位每级的
-    // 表项,量化时在相邻两级间做 Bayer 抖动。ramp 项是 load 时入池的精确色,
-    // find_exact 必中;万一没中(池被挤爆)退回通用反查
-    uint8_t ramp_idx[C8PAL_THEME_RAMP_LEVELS + 1];
-    for(int i = 0; i < C8PAL_THEME_RAMP_LEVELS; i++){
-        uint32_t a = 255u * (uint32_t)(C8PAL_THEME_RAMP_LEVELS - i) / C8PAL_THEME_RAMP_LEVELS;
-        uint32_t c = (a << 24) | rgb;
-        int idx = c8pal_find_exact(c);
-        ramp_idx[i] = idx >= 0 ? (uint8_t)idx : c8pal_index(c);
+    for(int i = 0; i < C8PAL_THEME_RAMP_LEVELS; ++i){
+        unsigned alpha = 255u * (C8PAL_THEME_RAMP_LEVELS - i) / C8PAL_THEME_RAMP_LEVELS;
+        uint32_t argb = (alpha << 24) | (p->color & 0xffffff);
+        int slot = c8pal_find_exact(argb);
+        a->ramp[i] = slot < 0 ? c8pal_index(argb) : slot;
     }
-    ramp_idx[C8PAL_THEME_RAMP_LEVELS] = C8PAL_IDX_TRANSPARENT;
 #endif
+}
 
-    uint32_t row[S(radius - 1)];
-#if OVERLAY_USE_C8
-    uint8_t text_px[S(radius - 1)];
-#endif
-
-    for(int py = 0; py < S(radius - 1); py++){
-        int ly = py / UI_SCALE;
-        int span = S(radius - 1 - ly);   // 本行 fade 覆盖的像素数，靠右边缘对齐
-        int fby = OVERLAY_HEIGHT - 1 - py;
-        int row_x0 = OVERLAY_WIDTH - span;
-
-        for(int i = 0; i < span; i++){
-            int px = span - 1 - i;       // px: 距右边缘的距离
-            row[i] = rgb | ((uint32_t)alpha_lut[px / UI_SCALE + ly] << 24);
+static void ark_edges(ark_scan_t *a, fbdraw_fb_t *fb, int ms, int prev){
+    if(prev < ARK_LEFT_END){
+        // 斜切边只向下移动，已经扫过的行无需再写。恢复时 prev = -1。
+        int edge = ark_scale(ARK_LEFT_H + S(48), ark_out(ark_phase(ms, 0, ARK_LEFT_END)));
+        int old = ark_scale(ARK_LEFT_H + S(48), ark_out(ark_phase(prev, 0, ARK_LEFT_END)));
+        int first = LV_MAX(0, old - S(50));
+        int last = LV_MIN(ARK_LEFT_H, edge + S(2));
+        for(int y = first; y < last; ++y){
+            int w = LV_CLAMP(0, (edge - y) * 2 + S(4), ARK_LEFT_W);
+            if(y < S(39)) w = ARK_LEFT_W;
+            ark_pixel_t *line = (ark_pixel_t *)fb->vaddr + y * OVERLAY_WIDTH;
+            memcpy(line, a->left[y], w * sizeof(*line));
+            if(w > 0 && w < S(58)) ark_box(fb, w - S(2), y, S(2), 1, a->accent);
         }
+    }
+    int right_h = ark_scale(ARK_RIGHT_H, ark_out(ark_phase(ms, 0, ARK_RIGHT_END)));
+    if(prev < ARK_RIGHT_END){
+        int x = OVERLAY_WIDTH - ARK_RIGHT_W;
+        int old = ark_scale(ARK_RIGHT_H, ark_out(ark_phase(prev, 0, ARK_RIGHT_END)));
+        int first = LV_MAX(0, old - S(2));
+        ark_copy(fb, x, first, ark_surface(a->right, ARK_RIGHT_W, ARK_RIGHT_H), first, right_h - first);
+        if(right_h > 0 && right_h < ARK_RIGHT_H)
+            ark_box(fb, OVERLAY_WIDTH - S(20), right_h - S(2), S(20), S(2), a->accent);
+    }
 
-        // logo 覆盖的列范围(混合结果不再是纯 ramp 色,量化走通用反查)
-        int logo_l = span, logo_r = -1;
-        if(logo_addr && logo_opacity > 0){
-            int lrow = fby - logo_y0;
-            if(lrow >= 0 && lrow < logo_h){
-                for(int lcol = 0; lcol < logo_w; lcol++){
-                    int i = logo_x0 + lcol - row_x0;
-                    if(i < 0 || i >= span) continue;
-                    if(i < logo_l) logo_l = i;
-                    if(i > logo_r) logo_r = i;
-                    uint32_t px32 = logo_addr[lrow * logo_w + lcol];
-                    uint8_t a = (px32 >> 24) & 0xFF;
-                    if(logo_opacity != 255) a = (uint8_t)(((uint32_t)a * logo_opacity + 127u) / 255u);
-                    fbdraw_blend_over_at(&row[i], (px32 >> 16) & 0xFF, (px32 >> 8) & 0xFF, px32 & 0xFF, a);
+    fbdraw_fb_t arrows = ark_asset(CACHE_ASSETS_TOP_RIGHT_ARROW);
+    int y = OVERLAY_ARKNIGHTS_TOP_RIGHT_ARROW_OFFSET_Y;
+    if(arrows.height <= 0 || right_h <= y) return;
+    int x = OVERLAY_WIDTH - arrows.width;
+    int offset = (a->elapsed_us / OVERLAY_ANIMATION_STEP_TIME) % arrows.height;
+    int h = LV_MIN(arrows.height, right_h - y);
+    ark_copy(fb, x, y, arrows, arrows.height - offset, LV_MIN(h, offset));
+    ark_copy(fb, x, y + offset, arrows, 0, h - offset);
+}
+
+static void ark_barcode(ark_scan_t *a, fbdraw_fb_t *fb, int ms){
+    fbdraw_fb_t bar = ark_asset(CACHE_ASSETS_BTM_LEFT_BAR);
+    int h = ark_scale(bar.height, ark_out(ark_phase(ms, 120, 760)));
+    if(!h || h > ARK_H || bar.width > ARK_W) return;
+    fbdraw_fb_t strip = ark_surface(ark_panel, bar.width, h);
+    ark_copy(&strip, 0, 0, bar, bar.height - h, h);
+    if(h < bar.height) ark_box(&strip, 0, 0, bar.width, S(2), a->accent);
+    int phase = ark_phase(ms, 530, ARK_BARCODE_END);
+    if(phase && a->params->barcode_text[0]){
+        int scan = ark_scale(ARK_BAR_H, phase);
+        int top = OVERLAY_ARKNIGHTS_BARCODE_OFFSET_Y - (OVERLAY_HEIGHT - h);
+        ark_copy(&strip, S(1), top, ark_surface(a->barcode, ARK_BAR_W, ARK_BAR_H), 0, scan);
+        if(phase < ARK_ONE){
+            int y = top + scan;
+            for(int i = S(3); i < LV_MIN(scan, S(20)); i += S(3))
+                ark_box(&strip, S(1), y - i, ARK_BAR_W, 1, a->accent);
+            ark_box(&strip, 0, y - S(2), ARK_BAR_W + S(6), S(3), a->accent);
+            ark_box(&strip, 0, y - S(2), ARK_BAR_W + S(6), S(1), 0xffffffff);
+            for(int i = 0; i < S(4); i++)
+                ark_box(&strip, bar.width - 1 - i, y - i, 1, i * 2 + 1, a->accent);
+        }
+    }
+    ark_copy(fb, 0, OVERLAY_HEIGHT - h, strip, 0, h);
+}
+
+static void ark_corner(const ark_scan_t *a, int ms){
+    const olopinfo_params_t *p = a->params;
+    int radius = ark_scale(OVERLAY_ARKNIGHTS_CORNER_RADIUS, ark_phase(ms, 1200, 2220));
+    if(radius < 2) return;
+    int beam = ark_scale(S(OVERLAY_ARKNIGHTS_CORNER_RADIUS + 20), ark_phase(ms, 1550, ARK_END_MS));
+    int logo_x = ARK_W - S(10) - p->logo_w, logo_y = ARK_H - S(10) - p->logo_h;
+    // 同一对角线共用透明度，纯渐变走精确色阶，扫光置于标志和文字下层。
+    uint8_t alpha[OVERLAY_ARKNIGHTS_CORNER_RADIUS];
+    for(int i = 0; i < radius; ++i) alpha[i] = 255 - i * 255 / radius;
+    for(int dy = 0; dy < S(radius - 1); ++dy){
+        int y = ARK_H - 1 - dy;
+        int span = S(radius - 1 - dy / UI_SCALE);
+        for(int dx = 0; dx < span; ++dx){
+            int x = ARK_W - 1 - dx;
+            int distance = beam - dx - dy;
+            uint8_t opacity = alpha[dx / UI_SCALE + dy / UI_SCALE];
+            uint32_t pixel = ((uint32_t)opacity << 24) | (p->color & 0xffffff);
+            bool mixed = false;
+            if(beam && distance >= 0 && (distance < S(6) || (distance >= S(8) && distance < S(9)) ||
+                    (distance >= S(12) && distance < S(20) && x % S(8) < S(1)))){
+                pixel = distance < S(1) ? 0xffffffff : a->accent;
+                mixed = true;
+            }
+            int u = x - logo_x, v = y - logo_y;
+            if(distance >= 0 && p->logo_addr && u >= 0 && u < p->logo_w && v >= 0 && v < p->logo_h){
+                uint32_t logo = p->logo_addr[v * p->logo_w + u];
+                if(logo >> 24){
+                    fbdraw_blend_over_at(&pixel, logo >> 16, logo >> 8, logo, logo >> 24);
+                    mixed = true;
                 }
             }
-        }
-
 #if OVERLAY_USE_C8
-        memset(text_px, 0, (size_t)span);
-        blend_aux_scratch_row(row, row_x0, span, fby, text_px);
+            int value = (255 - opacity) * C8PAL_THEME_RAMP_LEVELS;
+            int level = value / 255 + (fbdraw_bayer8[(ARK_Y + y) & 7][(ARK_X + x) & 7] * 4 < value % 255);
+            ark_panel[y][x] = mixed ? c8pal_index(pixel) : a->ramp[level];
 #else
-        blend_aux_scratch_row(row, row_x0, span, fby, NULL);
+            (void)mixed;
+            ark_panel[y][x] = pixel;
 #endif
+        }
+    }
+}
 
+static void ark_rule(fbdraw_fb_t *fb, int y, int phase, uint32_t accent){
+    if(!phase) return;
+    int end = ark_scale(OVERLAY_ARKNIGHTS_LINE_WIDTH, ark_out(phase));
+    ark_box(fb, 0, y, end, S(1), 0xffffffff);
+    if(phase == ARK_ONE) return;
+    int trail = ark_scale(S(22), ARK_ONE - abs(2 * phase - ARK_ONE));
+    ark_box(fb, end - trail, y, trail, S(2), accent);
+    ark_box(fb, end - S(1), y - S(2), S(3), S(5), 0xffffffff);
+    ark_box(fb, end + S(3), y, S(2), S(2), accent);
+}
+
+static void ark_text(fbdraw_fb_t *fb, int y, const char *text, int width, const lv_font_t *font){
+    if(width <= 0 || !text[0]) return;
+    fbdraw_rect_t r = {0, y - ARK_Y, width, ARK_H};
+    fbdraw_text(fb, &r, text, font, 0xffffffff, 0, 0);
+}
+
+static void ark_identity(const ark_scan_t *a, fbdraw_fb_t *fb, int ms){
+    const olopinfo_params_t *p = a->params;
+    int name = ark_out(ark_phase(ms, ARK_RIGHT_END, 1290));
+    if(name && a->name_w){
+        int edge = ark_scale(a->name_w + S(12), name) - S(6);
+        ark_text(fb, OVERLAY_ARKNIGHTS_OPNAME_OFFSET_Y, p->operator_name, a->name_w, font_get(FONT_DISPLAY, 40));
+        if(name < ARK_ONE){
+            for(int y = 0; y < OVERLAY_ARKNIGHTS_UPPERLINE_OFFSET_Y - ARK_Y; ++y){
+                int x = edge + S(6) - y / 4;
+                ark_box(fb, x, y, a->name_w - x, 1, 0);
+                if(x > 0 && x < a->name_w) ark_box(fb, x, y, S(3), 1, a->accent);
+            }
+            int x = a->name_w + S(1) + ark_scale(S(10), ARK_ONE - name);
+            int y = OVERLAY_ARKNIGHTS_UPPERLINE_OFFSET_Y - ARK_Y - S(5);
+            ark_box(fb, 0, 0, S(9), S(1), a->accent);
+            ark_box(fb, 0, 0, S(1), S(8), a->accent);
+            ark_box(fb, x - S(8), y, S(9), S(1), a->accent);
+            ark_box(fb, x, y - S(7), S(1), S(8), a->accent);
+        }
+    }
+    ark_rule(fb, OVERLAY_ARKNIGHTS_UPPERLINE_OFFSET_Y - ARK_Y, ark_phase(ms, 710, 1390), a->accent);
+    ark_rule(fb, OVERLAY_ARKNIGHTS_LOWERLINE_OFFSET_Y - ARK_Y, ark_phase(ms, 880, 1550), a->accent);
+
+    int code = ark_phase(ms, 910, 1720);
+    if(code && p->operator_code[0]){
+        const char *text = p->operator_code;
+        char buf[sizeof(p->operator_code)];
+        if(code < ARK_ONE){
+            int fixed = ark_scale(a->code_length, code);
+            uint32_t pos = 0;
+            for(int i = 0; i < fixed; i++) lv_text_encoded_next(text, &pos);
+            memcpy(buf, text, pos);
+            size_t out = pos;
+            for(int i = 0; i < 3 && out + 1 < sizeof(buf); i++){
+                uint32_t cp = lv_text_encoded_next(text, &pos);
+                if(!cp) break;
+                buf[out++] = cp == ' ' ? ' ' : '0' + (ms / 33 + 7 * i) % 10;
+            }
+            buf[out] = 0;
+            text = buf;
+        }
+        ark_text(fb, OVERLAY_ARKNIGHTS_OPCODE_OFFSET_Y, text, ARK_W, font_get(FONT_BODY, 14));
+    }
+    int staff = ark_out(ark_phase(ms, 1130, 1830));
+    if(staff && a->staff_w){
+        ark_text(fb, OVERLAY_ARKNIGHTS_STAFF_TEXT_OFFSET_Y, p->staff_text,
+                 ark_scale(a->staff_w, staff), font_get(FONT_BODY, 14));
+    }
+}
+
+static void ark_class(const ark_scan_t *a, fbdraw_fb_t *fb, int ms){
+    const olopinfo_params_t *p = a->params;
+    int lock = ark_phase(ms, 1250, 1990);
+    if(!lock || !p->class_addr || p->class_w <= 0 || p->class_h <= 0) return;
+    int x = 0, y = OVERLAY_ARKNIGHTS_CLASS_ICON_OFFSET_Y - ARK_Y;
+    int w = LV_MIN(p->class_w, ARK_W), h = LV_MIN(p->class_h, ARK_H - y);
+    int scan = ark_scale(h, ark_phase(ms, 1370, 1930));
+    fbdraw_fb_t src = {p->class_addr, p->class_w, p->class_h, FBDRAW_FMT_ARGB8888};
+    ark_copy(fb, x, y, src, 0, scan);
+    if(lock == ARK_ONE) return;
+    int gap = S(2) + ark_scale(S(10), ARK_ONE - ark_out(lock)) + ark_scale(S(5), ark_phase(ms, 1890, 1990));
+    for(int i = 0; i < 2; i++) for(int j = 0; j < 2; j++){
+        int cx = i ? w + gap : 0, cy = y + (j ? h + gap : -gap);
+        ark_box(fb, cx - (i ? S(7) : 0), cy, S(8), S(1), a->accent);
+        ark_box(fb, cx, cy - (j ? S(7) : 0), S(1), S(8), a->accent);
+    }
+    if(scan > 0 && scan < h){
+        for(int i = S(2); i < LV_MIN(scan, S(9)); i += S(2))
+            ark_box(fb, x, y + scan - i, w, S(1), 0xff000000);
+        ark_box(fb, x, y + scan, w, S(2), a->accent);
+    }
+}
+
+static void ark_footer(const ark_scan_t *a, fbdraw_fb_t *fb, int ms){
+    int sweep = ark_out(ark_phase(ms, 1540, 2250));
+    if(sweep){
+        fbdraw_fb_t bar = ark_asset(CACHE_ASSETS_AK_BAR);
+        int w = ark_scale(bar.width, sweep);
+        int y = OVERLAY_ARKNIGHTS_AK_BAR_OFFSET_Y - ARK_Y;
+        fbdraw_rect_t src = {0, 0, w, bar.height}, dst = {0, y, w, bar.height};
+        if(w > 0 && bar.vaddr) fbdraw_copy_rect(&bar, fb, &src, &dst);
+        if(sweep < ARK_ONE) ark_box(fb, w, y, S(2), bar.height, a->accent);
+    }
+    const char *line = a->params->aux_text;
+    if(!line[0] || ms < 1720) return;
+    const lv_font_t *font = font_get(FONT_BODY, 14);
+    for(int i = 0; *line; ++i){
+        int y = OVERLAY_ARKNIGHTS_AUX_TEXT_OFFSET_Y + i * S(14);
+        if(y >= OVERLAY_HEIGHT + S(4)) break;
+        int start = 1720 + i * 240;
+        int reveal = ark_out(ark_phase(ms, start, LV_MIN(start + 800, ARK_END_MS)));
+        if(!reveal) break;
+        const char *end = strchr(line, '\n');
+        size_t n = end ? (size_t)(end - line) : strlen(line);
+        char text[sizeof(a->params->aux_text)];
+        memcpy(text, line, n);
+        text[n] = 0;
+        int width = reveal == ARK_ONE ? ARK_W : ark_text_width(text, font);
+        ark_text(fb, y, text, ark_scale(width, reveal), font);
+        if(!end) break;
+        line = end + 1;
+    }
+}
+
+static void ark_draw(ark_scan_t *a, int prev){
+    fbdraw_fb_t fb = ark_surface(a->overlay->overlay_buf.vaddr, OVERLAY_WIDTH, OVERLAY_HEIGHT);
+    int ms = LV_MIN(a->elapsed_us / 1000, ARK_END_MS);
+    if(prev < 0) memset(fb.vaddr, 0, OVERLAY_BUF_BYTES);
 #if OVERLAY_USE_C8
-        // 行内合成仍是 8888(fade+logo+aux 的 8bit alpha 语义保留),落盘时量化。
-        // 纯 fade 像素按 alpha 直接定位 ramp 层级,层间 Bayer 抖动(64 阶,
-        // 断层化成 stipple 密度渐变);logo 或文字混过的像素走通用反查
-        uint8_t crow[span];
-        for(int i = 0; i < span; i++){
-            if((i >= logo_l && i <= logo_r) || text_px[i]){
-                crow[i] = c8pal_index(row[i]);
-                continue;
-            }
-            uint32_t a = row[i] >> 24;
-            int num = (int)(255u - a) * C8PAL_THEME_RAMP_LEVELS;
-            int li = num / 255;
-            int rem = num % 255;
-            if((int)fbdraw_bayer8[fby & 7][(row_x0 + i) & 7] * 4 < rem) li++;
-            if(li > C8PAL_THEME_RAMP_LEVELS) li = C8PAL_THEME_RAMP_LEVELS;
-            crow[i] = ramp_idx[li];
-        }
-        memcpy((uint8_t*)vaddr + (size_t)fby * OVERLAY_WIDTH + row_x0, crow, (size_t)span);
-#else
-        memcpy(vaddr + fby * OVERLAY_WIDTH + row_x0, row, (size_t)span * 4);
+    if(prev < ARK_END_MS){
+        // 扫光会改变 Logo 边缘的混色与命中顺序。每帧使用相同起点，菜单返回时颜色才一致。
+        c8pal_reset_opaque_cache();
+        c8pal_index(0xffffffff);
+        c8pal_index(0xff000000);
+        c8pal_index(a->accent);
+    }
 #endif
-    }
-}
-// 绘制arknights overlay的worker.
-// 不处理跳帧了。
-static void arknights_overlay_worker(void *userdata,int skipped_frames){
-    arknights_overlay_worker_data_t* data = (arknights_overlay_worker_data_t*)userdata;
-    if(current_ark != data) return;
+    ark_edges(a, &fb, ms, prev);
+    if(prev < ARK_BARCODE_END) ark_barcode(a, &fb, ms);
+    if(ms < ARK_RIGHT_END || prev >= ARK_END_MS) return;
 
-    // 是否要求我们退出
-    if(data->overlay->request_abort){
-        prts_timer_cancel(data->overlay->overlay_timer_handle);
-        data->overlay->overlay_timer_handle = 0;
-        current_ark = NULL;
-        log_debug("arknights overlay worker: request abort");
-        return;
-    }
-    if(data->overlay->ui_owned) return;
-
-    // =============  状态转移  ==================
-    // == 文本 打字机效果 START
-
-    // name
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_NAME_START_FRAME && data->operator_name_cpidx != data->operator_name_cpcnt){
-        if(data->curr_frame % OVERLAY_ANIMATION_OPINFO_NAME_FRAME_PER_CODEPOINT == 0){
-            data->operator_name_cpidx++;
-            data->update.operator_name = 1;
-        }
-    }
-
-    //code
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_CODE_START_FRAME && data->operator_code_cpidx != data->operator_code_cpcnt){
-        if(data->curr_frame % OVERLAY_ANIMATION_OPINFO_CODE_FRAME_PER_CODEPOINT == 0){
-            data->operator_code_cpidx++;
-            data->update.operator_code = 1;
-        }
-    }
-
-    //stuff text
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_STAFF_TEXT_START_FRAME && data->stuff_text_cpidx != data->stuff_text_cpcnt){
-        if(data->curr_frame % OVERLAY_ANIMATION_OPINFO_STAFF_TEXT_FRAME_PER_CODEPOINT == 0){
-            data->stuff_text_cpidx++;
-            data->update.staff_text = 1;
-        }
-    }
-
-    //aux text
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_AUX_TEXT_START_FRAME && data->aux_text_cpidx != data->aux_text_cpcnt){
-        if(data->curr_frame % OVERLAY_ANIMATION_OPINFO_AUX_TEXT_FRAME_PER_CODEPOINT == 0){
-            data->aux_text_cpidx++;
-            data->update.aux_text = 1;
-        }
-    }
-
-    // == 文本 打字机效果 END
-
-    // == BARCODE 和 CLASSICON 的 Eink效果
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_CLASSICON_START_FRAME && data->class_icon_state != ANIMATION_EINK_CONTENT){
-        if(data->curr_frame % OVERLAY_ANIMATION_OPINFO_CLASSICON_FRAME_PER_STATE == 0){
-            data->class_icon_state++;
-            data->update.class_icon = 1;
-        }
-    }
-
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_BARCODE_START_FRAME && data->barcode_state != ANIMATION_EINK_CONTENT){
-        if(data->curr_frame % OVERLAY_ANIMATION_OPINFO_BARCODE_FRAME_PER_STATE == 0){
-            data->barcode_state++;
-            data->update.barcode = 1;
-        }
-    }
-    // == BARCODE 和 CLASSICON 的 Eink效果 end ==
-
-    // == color fade 和 logo fade start ==
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_COLOR_FADE_START_FRAME && data->color_fade_value < OVERLAY_ANIMATION_OPINFO_COLOR_FADE_END_VALUE){
-        data->color_fade_value += OVERLAY_ANIMATION_OPINFO_COLOR_FADE_VALUE_PER_FRAME;
-        if(data->color_fade_value >= OVERLAY_ANIMATION_OPINFO_COLOR_FADE_END_VALUE){
-            data->color_fade_value = OVERLAY_ANIMATION_OPINFO_COLOR_FADE_END_VALUE;
-        }
-        data->update.fade_color = 1;
-    }
-    // == color fade 和 logo fade end ==
-
-    // == logo swipe start
-    if(data->curr_frame >= OVERLAY_ANIMATION_OPINFO_LOGO_FADE_START_FRAME && data->logo_fade_value < 255){
-        data->logo_fade_value += OVERLAY_ANIMATION_OPINFO_LOGO_FADE_VALUE_PER_FRAME;
-        if(data->logo_fade_value >= 255){
-            data->logo_fade_value = 255;
-        }
-        data->update.logo_fade = 1;
-        // logo 和 colorfade是冲突的
-        // colorfade 也需要重画
-        data->update.fade_color = 1;
-    }
-    // == logo swipe end ==
-
-    // == ak bar swipe start
-
-    int ak_bar_swipe_frame = data->curr_frame - OVERLAY_ANIMATION_OPINFO_AK_BAR_SWIPE_START_FRAME;
-    if (ak_bar_swipe_frame >= 0 && ak_bar_swipe_frame < OVERLAY_ANIMATION_OPINFO_AK_BAR_SWIPE_FRAME_COUNT){
-        data->update.ak_bar_swipe = 1;
-    }
-
-    // division line start
-
-    int div_line_upper_frame = data->curr_frame - OVERLAY_ANIMATION_OPINFO_LINE_UPPER_START_FRAME;
-    if (div_line_upper_frame >= 0 && div_line_upper_frame < OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT){
-        data->update.div_line_upper = 1;
-    }
-
-    int div_line_lower_frame = data->curr_frame - OVERLAY_ANIMATION_OPINFO_LINE_LOWER_START_FRAME;
-    if (div_line_lower_frame >= 0 && div_line_lower_frame < OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT){
-        data->update.div_line_lower = 1;
-    }
-
-    if(redraw_ark){
-        data->update.operator_name = data->operator_name_cpidx > 0;
-        data->update.operator_code = data->operator_code_cpidx > 0;
-        data->update.staff_text = data->stuff_text_cpidx > 0;
-        data->update.aux_text = data->aux_text_cpidx > 0;
-        data->update.class_icon = data->curr_frame >= OVERLAY_ANIMATION_OPINFO_CLASSICON_START_FRAME;
-        data->update.barcode = data->curr_frame >= OVERLAY_ANIMATION_OPINFO_BARCODE_START_FRAME;
-        data->update.fade_color = data->color_fade_value > 0 || data->logo_fade_value > 0;
-        data->update.ak_bar_swipe = ak_bar_swipe_frame >= 0;
-        data->update.div_line_upper = div_line_upper_frame >= 0;
-        data->update.div_line_lower = div_line_lower_frame >= 0;
-        if(ak_bar_swipe_frame >= OVERLAY_ANIMATION_OPINFO_AK_BAR_SWIPE_FRAME_COUNT)
-            ak_bar_swipe_frame = OVERLAY_ANIMATION_OPINFO_AK_BAR_SWIPE_FRAME_COUNT - 1;
-        if(div_line_upper_frame >= OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT)
-            div_line_upper_frame = OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT - 1;
-        if(div_line_lower_frame >= OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT)
-            div_line_lower_frame = OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT - 1;
-    }
-
-    // =========== 绘制 ================
-
-    int asset_w, asset_h;
-    uint8_t* asset_addr;
-    arknights_overlay_update_t * update = &data->update;
-
-    uint32_t* vaddr = (uint32_t*)data->overlay->overlay_buf.vaddr;
-
-    fbdraw_fb_t fbdst;
-    fbdraw_fb_t fbsrc;
-    fbdst.vaddr = vaddr;
-    fbdst.width = OVERLAY_WIDTH;
-    fbdst.height = OVERLAY_HEIGHT;
-    fbdst.fmt = FBDRAW_OVERLAY_FMT;
-
-
-    fbdraw_rect_t dst_rect;
-    fbdraw_rect_t src_rect;
-
-    olopinfo_params_t* params = data->params;
-
-    // == 文本 start ==
-    // name
-    if(update->operator_name){
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_OPNAME_OFFSET_Y;
-        dst_rect.w = OVERLAY_WIDTH;
-        dst_rect.h = OVERLAY_HEIGHT;
-
-        fbdraw_text_range(
-            &fbdst, &dst_rect,
-            params->operator_name,
-            font_get(FONT_DISPLAY, 40),
-            0xFFFFFFFF,0,
-            redraw_ark ? 0 : data->operator_name_cpidx, data->operator_name_cpidx + 1
-        );
-        update->operator_name = 0;
-    }
-    // code
-    if(update->operator_code){
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_OPCODE_OFFSET_Y;
-        dst_rect.w = OVERLAY_WIDTH;
-        dst_rect.h = OVERLAY_HEIGHT;
-
-        fbdraw_text_range(
-            &fbdst, &dst_rect,
-            params->operator_code,
-            font_get(FONT_BODY, 14),
-            0xFFFFFFFF,0,
-            redraw_ark ? 0 : data->operator_code_cpidx, data->operator_code_cpidx + 1
-        );
-        update->operator_code = 0;
-    }
-    //stuff text
-    if(update->staff_text){
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_STAFF_TEXT_OFFSET_Y;
-        dst_rect.w = OVERLAY_WIDTH;
-        dst_rect.h = OVERLAY_HEIGHT;
-
-        fbdraw_text_range(
-            &fbdst, &dst_rect,
-            params->staff_text,
-            font_get(FONT_BODY, 14),
-            0xFFFFFFFF,0,
-            redraw_ark ? 0 : data->stuff_text_cpidx, data->stuff_text_cpidx + 1
-        );
-        update->staff_text = 0;
-    }
-    //aux text
-    if(update->aux_text){
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_AUX_TEXT_OFFSET_Y;
-        dst_rect.w = OVERLAY_WIDTH;
-        dst_rect.h = OVERLAY_HEIGHT;
-
-        int aux_start = redraw_ark ? 0 : data->aux_text_cpidx;
-        if(aux_start == 0)
-            memset(aux_scratch, 0, sizeof(aux_scratch));
-        const lv_font_t *aux_font = font_get(FONT_BODY, 14);
-        fbdraw_text_range(
-            &fbdst, &dst_rect,
-            params->aux_text,
-            aux_font,
-            0xFFFFFFFF,S(14),
-            aux_start, data->aux_text_cpidx + 1
-        );
-        // 与显存各画一遍：三角外以这次落盘为准，三角内由 fade 合成时从 scratch 盖上
-        fbdraw_fb_t scratch_fb = {
-            .vaddr = aux_scratch,
-            .width = AUX_SCRATCH_W,
-            .height = AUX_SCRATCH_H,
-            .fmt = FBDRAW_FMT_ARGB8888,
-        };
-        fbdraw_rect_t scratch_rect = {
-            .x = 0,
-            .y = AUX_SCRATCH_PAD,
-            .w = AUX_SCRATCH_W,
-            .h = AUX_SCRATCH_H - AUX_SCRATCH_PAD,
-        };
-        fbdraw_text_range(
-            &scratch_fb, &scratch_rect,
-            params->aux_text,
-            aux_font,
-            0xFFFFFFFF,S(14),
-            aux_start, data->aux_text_cpidx + 1
-        );
-        update->aux_text = 0;
-    }
-    // == 文本 end ==
-
-    // == BARCODE 和 CLASSICON 的 Eink效果 start ==
-    if(update->barcode){
-        dst_rect.x = S(1);
-        dst_rect.y = OVERLAY_ARKNIGHTS_BARCODE_OFFSET_Y;
-        dst_rect.w = OVERLAY_ARKNIGHTS_BARCODE_WIDTH;
-        dst_rect.h = OVERLAY_ARKNIGHTS_BARCODE_HEIGHT;
-
-        if (data->barcode_state == ANIMATION_EINK_FIRST_BLACK){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFF000000);
-        }
-        else if (data->barcode_state == ANIMATION_EINK_FIRST_WHITE){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFFFFFFFF);
-        }
-        else if (data->barcode_state == ANIMATION_EINK_SECOND_BLACK){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFF000000);
-        }
-        else if (data->barcode_state == ANIMATION_EINK_SECOND_WHITE){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFFFFFFFF);
-        }
-        else if (data->barcode_state == ANIMATION_EINK_IDLE){
-            //does nothing
-        }
-        else{
-            fbdraw_barcode_rot90(&fbdst, &dst_rect, params->barcode_text, font_get(FONT_BODY, 14));
-        }
-
-        update->barcode = 0;
-    }
-
-    if(update->class_icon){
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_CLASS_ICON_OFFSET_Y;
-        dst_rect.w = params->class_w;
-        dst_rect.h = params->class_h;
-
-        if (data->class_icon_state == ANIMATION_EINK_FIRST_BLACK){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFF000000);
-        }
-        else if (data->class_icon_state == ANIMATION_EINK_FIRST_WHITE){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFFFFFFFF);
-        }
-        else if (data->class_icon_state == ANIMATION_EINK_SECOND_BLACK){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFF000000);
-        }
-        else if (data->class_icon_state == ANIMATION_EINK_SECOND_WHITE){
-            fbdraw_fill_rect(&fbdst, &dst_rect, 0xFFFFFFFF);
-        }
-        else if (data->class_icon_state == ANIMATION_EINK_IDLE){
-            //does nothing
-        }
-        else{
-            fbsrc.vaddr = (uint32_t*) params->class_addr;
-            fbsrc.width = params->class_w;
-            fbsrc.height = params->class_h;
-            fbsrc.fmt = FBDRAW_FMT_ARGB8888;
-
-            src_rect.x = 0;
-            src_rect.y = 0;
-            src_rect.w = params->class_w;
-            src_rect.h = params->class_h;
-
-            fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
-        }
-
-        update->class_icon = 0;
-    }
-    // == BARCODE 和 CLASSICON 的 Eink效果 end ==
-
-    // == color fade + logo：右下角同一片区域，合成后单次落盘，避免竞争闪烁
-    if(update->fade_color || update->logo_fade){
-        draw_color_fade_and_logo(
-            vaddr, data->color_fade_value, params->color,
-            params->logo_addr, params->logo_w, params->logo_h,
-            data->logo_fade_value
-        );
-        update->fade_color = 0;
-        update->logo_fade = 0;
-    }
-
-    if (update->ak_bar_swipe){
-        cacheassets_get_asset_from_global(CACHE_ASSETS_AK_BAR, &asset_w, &asset_h, &asset_addr);
-        fbsrc.vaddr = (uint32_t*)asset_addr;
-        fbsrc.width = asset_w;
-        fbsrc.height = asset_h;
-        fbsrc.fmt = FBDRAW_OVERLAY_FMT;
-
-        src_rect.x = 0;
-        src_rect.y = 0;
-        src_rect.w = data->ak_bar_swipe_bezeir_values[ak_bar_swipe_frame];
-        src_rect.h = asset_h;
-
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_AK_BAR_OFFSET_Y;
-        dst_rect.w = data->ak_bar_swipe_bezeir_values[ak_bar_swipe_frame];
-        dst_rect.h = OVERLAY_HEIGHT;
-
-        fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
-
-        update->ak_bar_swipe = 0;
-    }
-
-    if(update->div_line_upper){
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_UPPERLINE_OFFSET_Y;
-        dst_rect.w = data->div_line_bezeir_values[div_line_upper_frame];
-        dst_rect.h = S(1);
-        fbdraw_fill_rect(&fbdst, &dst_rect, 0xFFFFFFFF);
-
-        update->div_line_upper = 0;
-    }
-
-    if(update->div_line_lower){
-        dst_rect.x = OVERLAY_ARKNIGHTS_BTM_INFO_OFFSET_X;
-        dst_rect.y = OVERLAY_ARKNIGHTS_LOWERLINE_OFFSET_Y;
-        dst_rect.w = data->div_line_bezeir_values[div_line_lower_frame];
-        dst_rect.h = S(1);
-        fbdraw_fill_rect(&fbdst, &dst_rect, 0xFFFFFFFF);
-
-        update->div_line_lower = 0;
-    }
-
-    // ARROWS. it always redraw
-
-    cacheassets_get_asset_from_global(CACHE_ASSETS_TOP_RIGHT_ARROW, &asset_w, &asset_h, &asset_addr);
-    fbsrc.vaddr = (uint32_t*)asset_addr;
-    fbsrc.width = asset_w;
-    fbsrc.height = asset_h;
-    fbsrc.fmt = FBDRAW_OVERLAY_FMT;
-
-    src_rect.x = 0;
-    src_rect.y = 0;
-    src_rect.w = asset_w;
-    src_rect.h = data->arrow_y_value;
-
-    dst_rect.x = OVERLAY_WIDTH - asset_w;
-    dst_rect.y = OVERLAY_ARKNIGHTS_TOP_RIGHT_ARROW_OFFSET_Y + (asset_h - data->arrow_y_value);
-    dst_rect.w = asset_w;
-    dst_rect.h = data->arrow_y_value;
-
-    fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
-
-    src_rect.x = 0;
-    src_rect.y = data->arrow_y_value;
-    src_rect.w = asset_w;
-    src_rect.h = asset_h - data->arrow_y_value;
-
-    dst_rect.x = OVERLAY_WIDTH - asset_w;
-    dst_rect.y = OVERLAY_ARKNIGHTS_TOP_RIGHT_ARROW_OFFSET_Y;
-    dst_rect.w = asset_w;
-    dst_rect.h = asset_h - data->arrow_y_value;
-
-    fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
-
-    data->arrow_y_value -= OVERLAY_ANIMATION_OPINFO_ARROW_Y_INCR_PER_FRAME;
-    if(data->arrow_y_value <= 0){
-        data->arrow_y_value = asset_h;
-    }
-
-    redraw_ark = false;
-    data->curr_frame++;
+    fbdraw_fb_t panel = ark_surface(ark_panel, ARK_W, ARK_H);
+    memset(ark_panel, 0, sizeof(ark_panel));
+    ark_copy(&panel, ARK_W - ARK_RIGHT_W, 0, ark_surface(a->right, ARK_RIGHT_W, ARK_RIGHT_H),
+             ARK_Y, ARK_RIGHT_H - ARK_Y);
+    ark_corner(a, ms);
+    ark_identity(a, &panel, ms);
+    ark_class(a, &panel, ms);
+    ark_footer(a, &panel, ms);
+    ark_copy(&fb, ARK_X, ARK_Y, panel, 0, ARK_H);
 }
 
-// 定时器回调。来自普瑞塞斯 的 rt 启动的 sigev_thread 线程。
-static void arknights_overlay_worker_timer_cb(void *userdata,bool is_last){
-    arknights_overlay_worker_data_t* data = (arknights_overlay_worker_data_t*)userdata;
-    overlay_worker_schedule(data->overlay,arknights_overlay_worker,data);
-}
-
-static void init_template_arknights_overlay(uint32_t* vaddr, olopinfo_params_t* params){
-    log_info("init_template_arknights: rhodes_text=[%s]", params->rhodes_text);
-
-    fbdraw_fb_t fbsrc,fbdst;
-    fbdraw_rect_t src_rect,dst_rect;
-
-    memset(vaddr, 0, OVERLAY_BUF_BYTES);
-
-
-    fbdst.vaddr = vaddr;
-    fbdst.width = OVERLAY_WIDTH;
-    fbdst.height = OVERLAY_HEIGHT;
-    fbdst.fmt = FBDRAW_OVERLAY_FMT;
-
-    // 本函数的 fbsrc 全部来自 cacheasset(与显存同格式)
-    fbsrc.fmt = FBDRAW_OVERLAY_FMT;
-
-    int asset_w,asset_h;
-    uint8_t* asset_addr;
-
-    // TOP_LEFT_RECT
-    cacheassets_get_asset_from_global(CACHE_ASSETS_TOP_LEFT_RECT, &asset_w, &asset_h, &asset_addr);
-
-    fbsrc.vaddr = (uint32_t*)asset_addr;
-    fbsrc.width = asset_w;
-    fbsrc.height = asset_h;
-
-    src_rect.x = 0;
-    src_rect.y = 0;
-    src_rect.w = asset_w;
-    src_rect.h = asset_h;
-
-    dst_rect.x = OVERLAY_ARKNIGHTS_RECT_OFFSET_X;
-    dst_rect.y = 0;
-    dst_rect.w = asset_w;
-    dst_rect.h = asset_h;
-
-    fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
-
-    // BTM_LEFT_BAR
-    cacheassets_get_asset_from_global(CACHE_ASSETS_BTM_LEFT_BAR, &asset_w, &asset_h, &asset_addr);
-
-    fbsrc.vaddr = (uint32_t*)asset_addr;
-    fbsrc.width = asset_w;
-    fbsrc.height = asset_h;
-
-    src_rect.x = 0;
-    src_rect.y = 0;
-    src_rect.w = asset_w;
-    src_rect.h = asset_h;
-
-    dst_rect.x = 0;
-    dst_rect.y = OVERLAY_HEIGHT - asset_h;
-    dst_rect.w = asset_w;
-    dst_rect.h = asset_h;
-    fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
-
-    // TOP_RIGHT_BAR
-    cacheassets_get_asset_from_global(CACHE_ASSETS_TOP_RIGHT_BAR, &asset_w, &asset_h, &asset_addr);
-    fbsrc.vaddr = (uint32_t*)asset_addr;
-    fbsrc.width = asset_w;
-    fbsrc.height = asset_h;
-
-    src_rect.x = 0;
-    src_rect.y = 0;
-    src_rect.w = asset_w;
-    src_rect.h = asset_h;
-
-    dst_rect.x = OVERLAY_WIDTH - asset_w;
-    dst_rect.y = 0;
-    dst_rect.w = asset_w;
-    dst_rect.h = asset_h;
-    fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
-
-    // TOP_RIGHT_BAR 自定义文字（空格前 faux bold，空格后常规）
-    if (params->top_right_bar_text[0] != '\0') {
-        // 用黑色覆盖图片内嵌文字（图片内基准坐标 42,314 ~ 52,416，随分辨率 S()）
-        int bar_screen_x = OVERLAY_WIDTH - asset_w;
-        dst_rect.x = bar_screen_x + S(42);
-        dst_rect.y = S(314);
-        dst_rect.w = S(10);
-        dst_rect.h = S(102);
-        fbdraw_fill_rect(&fbdst, &dst_rect, 0xFF000000);
-
-        const char *space = strchr(params->top_right_bar_text, ' ');
-        if (space) {
-            char bold_part[40];
-            int bold_len = space - params->top_right_bar_text;
-            memcpy(bold_part, params->top_right_bar_text, bold_len);
-            bold_part[bold_len] = '\0';
-            const char *reg_part = space + 1;
-
-            int32_t bold_px = fbdraw_text_width(bold_part, font_get(FONT_DISPLAY, 10), S(2));
-            int32_t space_gap = S(6);
-
-            // Faux bold: 渲染两次，第二次 x+S(1) 偏移加粗笔画
-            fbdraw_rect_t r = { dst_rect.x, dst_rect.y, S(10), bold_px };
-            fbdraw_text_rot90(&fbdst, &r, bold_part, font_get(FONT_DISPLAY, 10), 0xFFFFFFFF, S(2));
-            fbdraw_rect_t r_fb = { dst_rect.x + S(1), dst_rect.y, S(10), bold_px };
-            fbdraw_text_rot90(&fbdst, &r_fb, bold_part, font_get(FONT_DISPLAY, 10), 0xFFFFFFFF, S(2));
-
-            // Regular: 渲染一次（无 faux bold）
-            int32_t reg_y = dst_rect.y + bold_px + space_gap;
-            int32_t reg_h = dst_rect.y + dst_rect.h - reg_y;
-            if (reg_h > 0 && reg_part[0] != '\0') {
-                fbdraw_rect_t r2 = { dst_rect.x, reg_y, S(10), reg_h };
-                fbdraw_text_rot90(&fbdst, &r2, reg_part, font_get(FONT_DISPLAY, 10), 0xFFFFFFFF, S(2));
-            }
-        } else {
-            // 无空格，全部 faux bold
-            fbdraw_text_rot90(&fbdst, &dst_rect, params->top_right_bar_text,
-                              font_get(FONT_DISPLAY, 10), 0xFFFFFFFF, S(2));
-            fbdraw_rect_t r_fb = { dst_rect.x + S(1), dst_rect.y, dst_rect.w, dst_rect.h };
-            fbdraw_text_rot90(&fbdst, &r_fb, params->top_right_bar_text,
-                              font_get(FONT_DISPLAY, 10), 0xFFFFFFFF, S(2));
+// 退场仅擦除当前前景，不再采样入场时间线或读取素材。即使在入场中途切换也不会补出未显示的字。
+static void ark_draw_exit(ark_scan_t *a, int ms){
+    fbdraw_fb_t fb = ark_surface(a->overlay->overlay_buf.vaddr, OVERLAY_WIDTH, OVERLAY_HEIGHT);
+    int entered = LV_MIN(a->elapsed_us / 1000, ARK_END_MS);
+    int sweep = ark_phase(ms, 0, 335);
+    int edge = ark_scale(ARK_W + ARK_H / 3, ARK_ONE - sweep);
+    if(sweep){
+        for(int y = 0; y < ARK_H; ++y){
+            int x = edge - y / 3;
+            if(x >= ARK_W) continue;
+            int cut = ARK_X + LV_MAX(0, x);
+            ark_box(&fb, cut, ARK_Y + y, OVERLAY_WIDTH - cut, 1, 0);
+            if(x <= 0 || entered < 1290) continue;
+            ark_box(&fb, cut, ARK_Y + y, S(2), 1, a->accent);
+            ark_box(&fb, cut + S(3), ARK_Y + y, S(1), 1, 0xffffffff);
+            if(y % S(8) < S(1)) ark_box(&fb, cut + S(6), ARK_Y + y, S(4), 1, a->accent);
         }
     }
 
-    // TOP_LEFT_RHODES
-    if (params->rhodes_text[0] != '\0') {
-        // 用户自定义文字替代 logo（顺时针旋转 +90° 显示，72px Bold）
-        dst_rect.x = 0;
-        dst_rect.y = S(5);
-        dst_rect.w = S(67);
-        dst_rect.h = OVERLAY_ARKNIGHTS_OPNAME_OFFSET_Y - S(5);
-        fbdraw_text_rot90(&fbdst, &dst_rect, params->rhodes_text, font_get(FONT_DISPLAY, 72), 0xFFFFFFFF, 0);
-    } else {
-        // 默认缓存图
-        cacheassets_get_asset_from_global(CACHE_ASSETS_TOP_LEFT_RHODES, &asset_w, &asset_h, &asset_addr);
-        fbsrc.vaddr = (uint32_t*)asset_addr;
-        fbsrc.width = asset_w;
-        fbsrc.height = asset_h;
-
-        src_rect.x = 0;
-        src_rect.y = 0;
-        src_rect.w = asset_w;
-        src_rect.h = asset_h;
-
-        dst_rect.x = 0;
-        dst_rect.y = 0;
-        dst_rect.w = asset_w;
-        dst_rect.h = asset_h;
-
-        fbdraw_copy_rect(&fbsrc, &fbdst, &src_rect, &dst_rect);
+    int drop = ark_phase(ms, 80, 410);
+    if(drop){
+        int y = ARK_LEFT_H + ark_scale(OVERLAY_HEIGHT - ARK_LEFT_H, drop);
+        ark_box(&fb, 0, ARK_LEFT_H, ARK_X, y - ARK_LEFT_H, 0);
+        if(drop < ARK_ONE && entered >= 760){
+            ark_box(&fb, 0, y - S(3), ARK_BAR_W + S(7), S(3), a->accent);
+            ark_box(&fb, 0, y - S(1), ARK_BAR_W + S(7), S(1), 0xffffffff);
+        }
     }
 
+    int right = ark_phase(ms, 95, 425);
+    if(right){
+        int y = ark_scale(ARK_Y, ARK_ONE - right);
+        ark_box(&fb, OVERLAY_WIDTH - ARK_RIGHT_W, y, ARK_RIGHT_W, ARK_Y - y, 0);
+        if(y && entered >= ARK_RIGHT_END) ark_box(&fb, OVERLAY_WIDTH - S(22), y, S(22), S(2), a->accent);
+    }
+    int left = ark_phase(ms, 155, UI_LAYER_ANIMATION_DURATION / 1000);
+    if(left){
+        int y = ark_scale(ARK_LEFT_H + S(32), ARK_ONE - left);
+        int first = LV_MAX(0, y - S(32));
+        for(int row = first; row < LV_MIN(y, ARK_LEFT_H); ++row){
+            int x = (y - row) * 2;
+            int end = row < ARK_Y ? ARK_LEFT_W : ARK_X;
+            ark_box(&fb, x, row, end - x, 1, 0);
+            if(entered >= ARK_LEFT_END) ark_box(&fb, x, row, S(2), 1, a->accent);
+        }
+        if(y < ARK_LEFT_H) ark_box(&fb, 0, y, ARK_X, ARK_LEFT_H - y, 0);
+        if(y < ARK_Y) ark_box(&fb, ARK_X, y, ARK_LEFT_W - ARK_X, ARK_Y - y, 0);
+    }
 }
 
-static bool show_arknights(overlay_t* overlay,olopinfo_params_t* params, bool handoff){
-    log_info("overlay_opinfo_show_arknights");
+bool overlay_opinfo_start_exit(overlay_t *overlay){
+    pthread_mutex_lock(&overlay->foreground_lock);
+    ark_scan_t *a = current_ark;
+    bool start = a && a->overlay == overlay && a->params && overlay->opinfo == a->params && overlay->overlay_timer_handle &&
+                 !overlay->ui_owned && !overlay->request_abort;
+    if(start){
+        overlay->opinfo = NULL;
+        a->params = NULL; // worker 见到空指针后只执行擦除，调用者可以立即释放旧图片。
+        a->start_us = get_mono_us();
+        a->exit_generation = overlay->foreground_generation;
+    }
+    pthread_mutex_unlock(&overlay->foreground_lock);
+    return start;
+}
 
-    // 先把图层挪到屏外再直绘单 buffer，绘制过程不可见
-    if(!handoff){
-        drm_warpper_set_layer_alpha(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 255);
+static void ark_stop_locked(overlay_t *overlay){
+    prts_timer_cancel(overlay->overlay_timer_handle);
+    overlay->overlay_timer_handle = 0;
+    overlay->overlay_used = 0;
+    current_ark = NULL;
+    pthread_cond_broadcast(&overlay->worker_done);
+}
+
+static void ark_finish_exit_locked(ark_scan_t *a){
+    overlay_t *overlay = a->overlay;
+    if(!overlay->ui_owned && a->exit_generation == overlay->foreground_generation){
+        memset(overlay->overlay_buf.vaddr, 0, OVERLAY_BUF_BYTES);
         drm_warpper_set_layer_coord(overlay->drm_warpper, DRM_WARPPER_LAYER_OVERLAY, 0, OVERLAY_HEIGHT);
     }
-    if(!apply_opinfo_palette(params) && handoff) return false;
+    ark_stop_locked(overlay);
+}
 
-    init_template_arknights_overlay((uint32_t*)overlay->overlay_buf.vaddr, params);
+void overlay_opinfo_finish_exit(overlay_t *overlay){
+    pthread_mutex_lock(&overlay->foreground_lock);
+    // 转场与最后一次绘制定时器可同时到期，先收掉旧 worker 才能复用显存和调色板。
+    if(current_ark && current_ark->overlay == overlay && !current_ark->params)
+        ark_finish_exit_locked(current_ark);
+    pthread_mutex_unlock(&overlay->foreground_lock);
+}
 
-    static arknights_overlay_worker_data_t data;
-    current_ark = &data;
-    redraw_ark = false;
-    memset(&data, 0, sizeof(arknights_overlay_worker_data_t));
-    data.overlay = overlay;
-    data.params = params;
-    data.operator_name_cpcnt = lv_text_get_encoded_length(params->operator_name);
-    data.operator_code_cpcnt = lv_text_get_encoded_length(params->operator_code);
-    data.stuff_text_cpcnt = lv_text_get_encoded_length(params->staff_text);
-    data.aux_text_cpcnt = lv_text_get_encoded_length(params->aux_text);
-    memset(aux_scratch, 0, sizeof(aux_scratch));
-
-    int h,w;
-    uint8_t* addr;
-    cacheassets_get_asset_from_global(CACHE_ASSETS_AK_BAR, &w, &h, &addr);
-
-    int32_t ctlx1 = LV_BEZIER_VAL_FLOAT(0.42);
-    int32_t ctly1 = LV_BEZIER_VAL_FLOAT(0);
-    int32_t ctx2 = LV_BEZIER_VAL_FLOAT(0.58);
-    int32_t cty2 = LV_BEZIER_VAL_FLOAT(1);
-
-    for(int i = 0; i < OVERLAY_ANIMATION_OPINFO_AK_BAR_SWIPE_FRAME_COUNT; i++){
-        uint32_t t = lv_map(i, 0, OVERLAY_ANIMATION_OPINFO_AK_BAR_SWIPE_FRAME_COUNT, 0, LV_BEZIER_VAL_MAX);
-        int32_t step = lv_cubic_bezier(t, ctlx1, ctly1, ctx2, cty2);
-        int32_t new_value;
-        new_value = step * w;
-        new_value = new_value >> LV_BEZIER_VAL_SHIFT;
-        data.ak_bar_swipe_bezeir_values[i] = new_value;
+static void arknights_overlay_worker(void *userdata, int skipped_frames){
+    overlay_t *overlay = userdata;
+    ark_scan_t *a = current_ark;
+    if(!a || a->overlay != overlay) return;
+    if(overlay->request_abort){
+        ark_stop_locked(overlay);
+        return;
     }
-
-    for(int i = 0; i < OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT; i++){
-        uint32_t t = lv_map(i, 0, OVERLAY_ANIMATION_OPINFO_LINE_FRAME_COUNT, 0, LV_BEZIER_VAL_MAX);
-        int32_t step = lv_cubic_bezier(t, ctlx1, ctly1, ctx2, cty2);
-        int32_t new_value;
-        new_value = step * OVERLAY_ARKNIGHTS_LINE_WIDTH;
-        new_value = new_value >> LV_BEZIER_VAL_SHIFT;
-        data.div_line_bezeir_values[i] = new_value;
+    if(!a->params){
+        uint64_t elapsed = get_mono_us() - a->start_us;
+        if(overlay->ui_owned || a->exit_generation != overlay->foreground_generation ||
+           elapsed >= UI_LAYER_ANIMATION_DURATION)
+            ark_finish_exit_locked(a);
+        else
+            ark_draw_exit(a, elapsed / 1000);
+        return;
     }
+    if(overlay->ui_owned) return;
+    int prev = LV_MIN(a->elapsed_us / 1000, ARK_END_MS);
+    a->elapsed_us = get_mono_us() - a->start_us;
+    ark_draw(a, prev);
+}
 
+static void arknights_overlay_worker_timer_cb(void *userdata, bool is_last){
+    overlay_worker_schedule(userdata, arknights_overlay_worker, userdata);
+}
+
+static bool show_arknights(overlay_t *overlay, olopinfo_params_t *params, bool handoff){
+    static ark_scan_t scan;
+    const int plane = DRM_WARPPER_LAYER_OVERLAY;
+    if(!handoff){
+        layer_animation_invalidate(overlay->layer_animation, plane);
+        drm_warpper_set_layer_coord(overlay->drm_warpper, plane, 0, OVERLAY_HEIGHT);
+    }
+    if(!apply_opinfo_palette(params)) return false;
+    memset(&scan, 0, sizeof(scan));
+    scan.overlay = overlay;
+    scan.params = params;
+    current_ark = &scan;
+    ark_prepare(&scan);
     overlay->request_abort = 0;
     overlay->overlay_used = 1;
-
-    prts_timer_create(
-        &overlay->overlay_timer_handle  ,
-        0,
-        OVERLAY_ANIMATION_STEP_TIME,
-        -1,
-        arknights_overlay_worker_timer_cb,
-        &data
-    );
-
-
-    if(handoff) return overlay_handoff_reveal_locked(overlay);
-    layer_animation_ease_in_out_move(
-        overlay->layer_animation,
-        DRM_WARPPER_LAYER_OVERLAY,
-        0, OVERLAY_HEIGHT,
-        0, 0,
-        1 * 1000 * 1000, 0
-    );
-    return true;
+    if(prts_timer_create(&overlay->overlay_timer_handle, 0, OVERLAY_ANIMATION_STEP_TIME,
+                         -1, arknights_overlay_worker_timer_cb, overlay) != 0){
+        overlay->overlay_timer_handle = 0;
+        scan.elapsed_us = OVERLAY_ANIMATION_OPINFO_ARKNIGHTS_DURATION;
+        log_warn("通行证定时器创建失败，直接显示完整信息");
+    }
+    ark_draw(&scan, -1);
+    bool ok = handoff ? overlay_handoff_reveal_locked(overlay)
+                      : drm_warpper_set_layer_pose(overlay->drm_warpper, plane, 0, 0, 255, false) == 0;
+    scan.start_us = get_mono_us() - scan.elapsed_us;
+    return ok;
 }
 
 void overlay_opinfo_forget_locked(overlay_t *overlay){
     overlay->opinfo = NULL;
+    if(!overlay->overlay_timer_handle) current_ark = NULL;
     if(!s_engine.active){
         free(s_engine.st);
         s_engine.st = NULL;
@@ -1884,9 +1577,10 @@ bool overlay_opinfo_restore_locked(overlay_t *overlay){
     fbdraw_fb_t dst = { (uint32_t *)overlay->overlay_buf.vaddr, OVERLAY_WIDTH, OVERLAY_HEIGHT, FBDRAW_OVERLAY_FMT };
     fbdraw_rect_t full = {0, 0, OVERLAY_WIDTH, OVERLAY_HEIGHT};
     if(params->type == OPINFO_TYPE_ARKNIGHTS){
-        init_template_arknights_overlay(dst.vaddr, params);
-        redraw_ark = true;
-        arknights_overlay_worker(current_ark, 0);
+        ark_draw(current_ark, -1);
+        bool ok = overlay_handoff_reveal_locked(overlay);
+        current_ark->start_us = get_mono_us() - current_ark->elapsed_us;
+        return ok;
     } else if(d->shadow){
         fbdraw_copy_rect(&d->shadow_fb, &dst, &full, &full);
     } else if(params->type == OPINFO_TYPE_IMAGE){

@@ -1,4 +1,4 @@
-#include <apps/apps_types.h>
+#include <apps/apps.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <time.h>
@@ -129,6 +129,8 @@ int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper
     if (ui_battery_init() != 0) return -1;
     ui_ipc_helper_init();
     ui_preview_start();   // 命令行 `preview` 时轮播弹窗预览,否则 no-op
+    char autostart_notice[256];
+    apps_autostart_boot(apps, autostart_notice, sizeof(autostart_notice));
 
     atomic_store(&lvgl_drm_warp->running, 1);
     if (pthread_create(&lvgl_drm_warp->lvgl_thread, NULL, lvgl_drm_warp_thread_entry, lvgl_drm_warp) != 0) {
@@ -136,6 +138,8 @@ int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper
         atomic_store(&lvgl_drm_warp->running, 0);
         return -1;
     }
+    if (*autostart_notice)
+        ui_warning_custom("开机自启动错误", autostart_notice, UI_ICON_TRIANGLE_EXCLAMATION, UI_COLOR_WARNING);
     log_info("==> LVGL warpper Initalized!");
     return 0;
 }
