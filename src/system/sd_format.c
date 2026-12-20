@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -24,6 +25,9 @@
 #define SD_MOUNTPOINT "/sd"
 /* 里面是本进程 pid。sd-hotplug 用它判断格式化是否还活着。 */
 #define SD_FORMAT_GUARD "/var/run/sd-formatting"
+#define SD_MOUNT_LOCK "/var/run/sdmount.lock"
+
+static int sd_lock_fd = -1;
 
 enum {
     CHILD_NONE = 0,
@@ -81,7 +85,10 @@ static int hotplug_guard_acquire(void)
 
 void sd_format_release_hotplug(void)
 {
+    if (sd_lock_fd < 0) return;
     (void)unlink(SD_FORMAT_GUARD);
+    close(sd_lock_fd);
+    sd_lock_fd = -1;
 }
 
 static int64_t monotonic_ms(void)
@@ -372,6 +379,22 @@ static int check_block_device(sd_format_t *format, const char *path)
     return 0;
 }
 
+static bool disk_matches(int fd, uint64_t expected)
+{
+    uint64_t actual;
+    return fd >= 0 && expected && ioctl(fd, BLKGETDISKSEQ, &actual) == 0 &&
+           actual == expected;
+}
+
+static bool same_card(sd_format_t *format, const char *device)
+{
+    int fd = open(device, O_RDONLY | O_CLOEXEC);
+    bool ok = disk_matches(fd, format->diskseq);
+    if (fd >= 0) close(fd);
+    if (!ok) set_error(format, "SD 卡已更换或不可用，请返回重新确认");
+    return ok;
+}
+
 int sd_format_preflight(sd_format_t *format)
 {
     boot_source_probe_t boot_probe;
@@ -381,6 +404,7 @@ int sd_format_preflight(sd_format_t *format)
         return -1;
     }
     format->phase = SD_FORMAT_PREFLIGHT;
+    format->diskseq = 0;
     format->progress = 0U;
     format->capable = false;
     format->mode = SD_FORMAT_MODE_UNKNOWN;
@@ -398,6 +422,14 @@ int sd_format_preflight(sd_format_t *format)
         format->mode = SD_FORMAT_MODE_DATA_PARTITION;
         format->target_partition = SD_PARTITION_DATA;
         if (check_block_device(format, SD_PARTITION_DATA) != 0) return -1;
+        int fd = open(SD_PARTITION_DATA, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || ioctl(fd, BLKGETDISKSEQ, &format->diskseq) != 0 ||
+            !format->diskseq) {
+            if (fd >= 0) close(fd);
+            set_error(format, "无法识别 SD 卡");
+            return -1;
+        }
+        close(fd);
     } else if (boot_probe.source == BOOT_SOURCE_NAND) {
         int fd;
         uint64_t device_size;
@@ -406,10 +438,11 @@ int sd_format_preflight(sd_format_t *format)
         format->target_partition = SD_PARTITION_FULL;
         if (check_block_device(format, SD_DEVICE) != 0) return -1;
         fd = open(SD_DEVICE, O_RDWR | O_CLOEXEC);
-        if (fd < 0 || ioctl(fd, BLKGETSIZE64, &device_size) != 0 ||
+        if (fd < 0 || ioctl(fd, BLKGETDISKSEQ, &format->diskseq) != 0 ||
+            !format->diskseq || ioctl(fd, BLKGETSIZE64, &device_size) != 0 ||
             ioctl(fd, BLKSSZGET, &sector_size) != 0) {
             if (fd >= 0) close(fd);
-            set_error(format, "无法读取 SD 卡容量或逻辑扇区大小");
+            set_error(format, "无法读取 SD 卡标识、容量或逻辑扇区大小");
             return -1;
         }
         close(fd);
@@ -498,18 +531,25 @@ static pid_t spawn_process(const char *path, char *const arguments[],
 
 static int spawn_fat(sd_format_t *format)
 {
+    char diskseq[48];
+    if (!same_card(format, format->target_partition)) return -1;
+    snprintf(diskseq, sizeof(diskseq), "--epass-diskseq=%llu",
+             (unsigned long long)format->diskseq);
     char *fat32_arguments[] = {
-        format->fat_tool_path, "-F", "32", "-n", "EPASS",
+        format->fat_tool_path, diskseq, "-F", "32", "-n", "EPASS",
         (char *)format->target_partition, NULL
     };
     char *fat_auto_arguments[] = {
-        format->fat_tool_path, "-n", "EPASS",
+        format->fat_tool_path, diskseq, "-n", "EPASS",
         (char *)format->target_partition, NULL
     };
     char **arguments = format->mode == SD_FORMAT_MODE_FULL_CARD ?
                        fat32_arguments : fat_auto_arguments;
     format->child_pid = spawn_process(format->fat_tool_path, arguments, NULL);
-    if (format->child_pid < 0) return -1;
+    if (format->child_pid < 0) {
+        set_error(format, "无法启动 FAT 格式化工具");
+        return -1;
+    }
     format->destructive = true;
     format->child_kind = CHILD_MKFS_FAT;
     format->phase = SD_FORMAT_CREATING_FILESYSTEM;
@@ -521,15 +561,33 @@ int sd_format_start(sd_format_t *format)
 {
     char *mountinfo;
     size_t index;
-    if (format == NULL ||
-        (format->phase != SD_FORMAT_IDLE && format->phase != SD_FORMAT_FAILED &&
-         format->phase != SD_FORMAT_COMPLETE &&
-         format->phase != SD_FORMAT_CANCELLED)) {
+    if (format == NULL || format->phase != SD_FORMAT_IDLE ||
+        !format->capable || !format->diskseq || sd_lock_fd >= 0) {
         errno = EBUSY;
         return -1;
     }
+    uint64_t confirmed = format->diskseq;
+    sd_format_mode_t mode = format->mode;
     sd_format_init(format);
     if (sd_format_preflight(format) != 0) return -1;
+    if (format->diskseq != confirmed || format->mode != mode) {
+        set_error(format, "SD 卡或启动方式已更换，请返回重新确认");
+        return -1;
+    }
+    /* Serialize with sdmount and package writers before enumerating mounts.
+     * The UI releases this lock alongside the hotplug guard on page exit. */
+    int lock = open(SD_MOUNT_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        if (lock >= 0) close(lock);
+        set_error(format, "SD 卡正忙，稍后请重新确认");
+        return -1;
+    }
+    sd_lock_fd = lock;
+    if (hotplug_guard_acquire() != 0) {
+        set_error(format, "无法标记格式化进行中: %s", strerror(errno));
+        sd_format_release_hotplug();
+        return -1;
+    }
     mountinfo = read_mountinfo();
     if (mountinfo == NULL ||
         sd_format_mountinfo_collect(mountinfo, format->mode,
@@ -542,11 +600,7 @@ int sd_format_start(sd_format_t *format)
     free(mountinfo);
     qsort(format->mounts.paths, format->mounts.count,
           sizeof(format->mounts.paths[0]), deeper_mount_first);
-    /* 写分区表会让 mdev 跑 sd-hotplug。标记必须在卸载和 fdisk 之前落盘。 */
-    if (hotplug_guard_acquire() != 0) {
-        set_error(format, "无法标记格式化进行中: %s", strerror(errno));
-        return -1;
-    }
+    if (!same_card(format, SD_DEVICE)) return -1;
     format->phase = SD_FORMAT_UNMOUNTING;
     format->progress = 10U;
     for (index = 0U; index < format->mounts.count; ++index) {
@@ -556,19 +610,13 @@ int sd_format_start(sd_format_t *format)
             return -1;
         }
     }
-    if (format->mode == SD_FORMAT_MODE_DATA_PARTITION) {
-        if (spawn_fat(format) != 0) {
-            set_error(format, "无法启动 FAT 格式化工具");
-            return -1;
-        }
-        return 0;
-    }
+    if (format->mode == SD_FORMAT_MODE_DATA_PARTITION) return spawn_fat(format);
+    if (!same_card(format, SD_DEVICE)) return -1;
     {
-        char *arguments[4];
-        arguments[0] = format->fdisk_path;
-        arguments[1] = "-u";
-        arguments[2] = (char *)SD_DEVICE;
-        arguments[3] = NULL;
+        char diskseq[48];
+        snprintf(diskseq, sizeof(diskseq), "--epass-diskseq=%llu",
+                 (unsigned long long)format->diskseq);
+        char *arguments[] = {format->fdisk_path, diskseq, "-u", SD_DEVICE, NULL};
         format->child_pid =
             spawn_process(format->fdisk_path, arguments, FDISK_SCRIPT);
     }
@@ -730,6 +778,7 @@ static int spawn_refresh(sd_format_t *format)
 
 static void finalize(sd_format_t *format)
 {
+    if (!same_card(format, format->target_partition)) return;
     if (create_text_file(SD_MOUNTPOINT "/.epass_sd",
                          "epass-sd-layout-v1\n") != 0 ||
         create_text_file(SD_MOUNTPOINT "/.epass_sd", "") != 0) {
@@ -747,7 +796,12 @@ static void after_child(sd_format_t *format, int child_kind)
 {
     if (child_kind == CHILD_FDISK) {
         int fd = open(SD_DEVICE, O_RDONLY | O_CLOEXEC);
-        if (fd < 0 || ioctl(fd, BLKRRPART) != 0) {
+        if (!disk_matches(fd, format->diskseq)) {
+            if (fd >= 0) close(fd);
+            set_error(format, "SD 卡已更换或不可用，请返回重新确认");
+            return;
+        }
+        if (ioctl(fd, BLKRRPART) != 0) {
             if (fd >= 0) close(fd);
             set_error(format, "BLKRRPART 失败: %s", strerror(errno));
             return;
@@ -757,13 +811,19 @@ static void after_child(sd_format_t *format, int child_kind)
         format->progress = 40U;
         format->deadline_ms = monotonic_ms() + 10000;
     } else if (child_kind == CHILD_MKFS_FAT) {
+        if (!same_card(format, format->target_partition)) return;
         format->phase = SD_FORMAT_MOUNTING;
         format->progress = 85U;
         if (mkdir(SD_MOUNTPOINT, 0755) != 0 && errno != EEXIST) {
             set_error(format, "无法创建 /sd: %s", strerror(errno));
         } else if (mount(format->target_partition, SD_MOUNTPOINT, "vfat",
-                         MS_NOATIME, "utf8=1") != 0) {
+                         MS_NOATIME | MS_RDONLY, "utf8=1") != 0) {
             set_error(format, "挂载 /sd 失败: %s", strerror(errno));
+        } else if (!same_card(format, format->target_partition)) {
+            (void)umount2(SD_MOUNTPOINT, MNT_DETACH);
+        } else if (mount(NULL, SD_MOUNTPOINT, NULL, MS_REMOUNT | MS_NOATIME, NULL) != 0) {
+            set_error(format, "无法切换到读写挂载: %s", strerror(errno));
+            (void)umount2(SD_MOUNTPOINT, MNT_DETACH);
         } else {
             format->phase = SD_FORMAT_POPULATING;
             format->progress = 90U;
@@ -788,6 +848,7 @@ void sd_format_poll(sd_format_t *format)
     if (format == NULL || sd_format_finished(format)) return;
     if (format->phase == SD_FORMAT_WAITING_PARTITION) {
         struct stat partition_status;
+        if (!same_card(format, SD_DEVICE)) return;
         if (stat(format->target_partition, &partition_status) == 0 &&
             S_ISBLK(partition_status.st_mode)) {
             /* 旧的 sd-hotplug 可能已经把还没 mkfs 的分区挂上了。 */
@@ -796,8 +857,7 @@ void sd_format_poll(sd_format_t *format)
                 set_error(format, "卸掉热插拔抢挂的 /sd 失败: %s", strerror(errno));
                 return;
             }
-            if (spawn_fat(format) != 0)
-                set_error(format, "无法启动 FAT 格式化工具");
+            (void)spawn_fat(format);
         } else if (monotonic_ms() >= format->deadline_ms) {
             set_error(format, "等待 SD 分区节点超时");
         }
@@ -814,7 +874,8 @@ void sd_format_poll(sd_format_t *format)
     format->child_pid = -1;
     format->child_kind = CHILD_NONE;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        set_error(format, "外部工具执行失败（wait 状态 %d）", status);
+        if (same_card(format, SD_DEVICE))
+            set_error(format, "外部工具执行失败（wait 状态 %d）", status);
         return;
     }
     after_child(format, child_kind);
