@@ -104,6 +104,7 @@ void sd_format_init(sd_format_t *format)
         memset(format, 0, sizeof(*format));
         format->phase = SD_FORMAT_IDLE;
         format->child_pid = -1;
+        format->child_stderr = -1;
         (void)snprintf(format->error, sizeof(format->error), "尚未执行预检");
     }
 }
@@ -484,29 +485,45 @@ static int deeper_mount_first(const void *left, const void *right)
     return 0;
 }
 
-static pid_t spawn_process(const char *path, char *const arguments[],
-                           const char *standard_input)
+static pid_t spawn_process(sd_format_t *format, const char *path, char *const arguments[],
+                           const char *standard_input, int input_fd)
 {
     int input_pipe[2] = {-1, -1};
+    int errors[2];
     pid_t child;
-    if (standard_input != NULL && pipe(input_pipe) != 0) return -1;
+    /* S01app discards stderr. Keep a bounded diagnostic without blocking a
+     * verbose child while the UI is between polls. */
+    if (pipe2(errors, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
+    if (standard_input != NULL) {
+        if (pipe2(input_pipe, O_CLOEXEC) != 0) {
+            close(errors[0]);
+            close(errors[1]);
+            return -1;
+        }
+        input_fd = input_pipe[0];
+    }
     child = fork();
     if (child == 0) {
-        if (standard_input != NULL) {
-            (void)close(input_pipe[1]);
-            if (dup2(input_pipe[0], STDIN_FILENO) < 0) _exit(126);
-            (void)close(input_pipe[0]);
+        /* Original descriptors are all close-on-exec. */
+        if (input_fd >= 0) {
+            if (dup2(input_fd, STDIN_FILENO) < 0 ||
+                fcntl(STDIN_FILENO, F_SETFD, 0) < 0) _exit(126);
         }
+        if (dup2(errors[1], STDERR_FILENO) < 0 ||
+            fcntl(STDERR_FILENO, F_SETFD, 0) < 0) _exit(126);
         execv(path, arguments);
         _exit(127);
     }
+    close(errors[1]);
     if (child < 0) {
+        close(errors[0]);
         if (standard_input != NULL) {
             (void)close(input_pipe[0]);
             (void)close(input_pipe[1]);
         }
         return -1;
     }
+    format->child_stderr = errors[0];
     if (standard_input != NULL) {
         const char *cursor = standard_input;
         size_t remaining = strlen(standard_input);
@@ -529,15 +546,22 @@ static pid_t spawn_process(const char *path, char *const arguments[],
     return child;
 }
 
-static int spawn_fat(sd_format_t *format)
+static int spawn_fat(sd_format_t *format, int partition_fd)
 {
     char diskseq[48];
-    if (!same_card(format, format->target_partition)) return -1;
+    /* mdev may unlink and recreate p1 after fdisk. Reopen the checked inode
+     * via stdin, retaining mkfs.fat's O_EXCL and writable-fd diskseq check. */
+    if (format->mode == SD_FORMAT_MODE_FULL_CARD) {
+        if (!disk_matches(partition_fd, format->diskseq)) {
+            set_error(format, "SD 卡已更换或不可用，请返回重新确认");
+            return -1;
+        }
+    } else if (!same_card(format, format->target_partition)) return -1;
     snprintf(diskseq, sizeof(diskseq), "--epass-diskseq=%llu",
              (unsigned long long)format->diskseq);
     char *fat32_arguments[] = {
         format->fat_tool_path, diskseq, "-F", "32", "-n", "EPASS",
-        (char *)format->target_partition, NULL
+        "/proc/self/fd/0", NULL
     };
     char *fat_auto_arguments[] = {
         format->fat_tool_path, diskseq, "-n", "EPASS",
@@ -545,7 +569,7 @@ static int spawn_fat(sd_format_t *format)
     };
     char **arguments = format->mode == SD_FORMAT_MODE_FULL_CARD ?
                        fat32_arguments : fat_auto_arguments;
-    format->child_pid = spawn_process(format->fat_tool_path, arguments, NULL);
+    format->child_pid = spawn_process(format, format->fat_tool_path, arguments, NULL, partition_fd);
     if (format->child_pid < 0) {
         set_error(format, "无法启动 FAT 格式化工具");
         return -1;
@@ -610,7 +634,7 @@ int sd_format_start(sd_format_t *format)
             return -1;
         }
     }
-    if (format->mode == SD_FORMAT_MODE_DATA_PARTITION) return spawn_fat(format);
+    if (format->mode == SD_FORMAT_MODE_DATA_PARTITION) return spawn_fat(format, -1);
     if (!same_card(format, SD_DEVICE)) return -1;
     {
         char diskseq[48];
@@ -618,7 +642,7 @@ int sd_format_start(sd_format_t *format)
                  (unsigned long long)format->diskseq);
         char *arguments[] = {format->fdisk_path, diskseq, "-u", SD_DEVICE, NULL};
         format->child_pid =
-            spawn_process(format->fdisk_path, arguments, FDISK_SCRIPT);
+            spawn_process(format, format->fdisk_path, arguments, FDISK_SCRIPT, -1);
     }
     if (format->child_pid < 0) {
         set_error(format, "无法启动 fdisk");
@@ -768,7 +792,7 @@ static int spawn_refresh(sd_format_t *format)
     char *usbctl_arguments[] = {format->refresh_path, "mtp", NULL};
     char **arguments = format->refresh_uses_usbaioctl ?
                        aio_arguments : usbctl_arguments;
-    format->child_pid = spawn_process(format->refresh_path, arguments, NULL);
+    format->child_pid = spawn_process(format, format->refresh_path, arguments, NULL, -1);
     if (format->child_pid < 0) return -1;
     format->child_kind = CHILD_REFRESH;
     format->phase = SD_FORMAT_REFRESHING_MTP;
@@ -792,52 +816,106 @@ static void finalize(sd_format_t *format)
     format->error[0] = '\0';
 }
 
+static bool partition_pending(sd_format_t *format)
+{
+    if (errno != ENOENT && errno != ENXIO && errno != ENODEV) return false;
+    if (monotonic_ms() >= format->deadline_ms)
+        set_error(format, "等待 SD 分区节点超时");
+    return true;
+}
+
+static void mount_partition(sd_format_t *format)
+{
+    if (mkdir(SD_MOUNTPOINT, 0755) != 0 && errno != EEXIST) {
+        set_error(format, "无法创建 /sd: %s", strerror(errno));
+    } else if (mount(format->target_partition, SD_MOUNTPOINT, "vfat",
+                     MS_NOATIME | MS_RDONLY, "utf8=1") != 0) {
+        if (!partition_pending(format))
+            set_error(format, "挂载 /sd 失败: %s", strerror(errno));
+    } else if (!same_card(format, format->target_partition)) {
+        (void)umount2(SD_MOUNTPOINT, MNT_DETACH);
+    } else if (mount(NULL, SD_MOUNTPOINT, NULL, MS_REMOUNT | MS_NOATIME, NULL) != 0) {
+        set_error(format, "无法切换到读写挂载: %s", strerror(errno));
+        (void)umount2(SD_MOUNTPOINT, MNT_DETACH);
+    } else {
+        format->phase = SD_FORMAT_POPULATING;
+        format->progress = 90U;
+        if (populate_without_marker() != 0) {
+            set_error(format, "创建 app/assets/README 失败: %s", strerror(errno));
+        } else if (!refresh_wanted(format)) {
+            finalize(format);
+        } else if (spawn_refresh(format) != 0) {
+            set_error(format, "无法刷新 MTP");
+        }
+    }
+}
+
+/* Only retry discovery of a temporarily missing node. Never replay a writer. */
+static void poll_partition(sd_format_t *format)
+{
+    struct stat st;
+    if (!same_card(format, SD_DEVICE)) return;
+    if (stat(format->target_partition, &st) != 0) {
+        if (!partition_pending(format))
+            set_error(format, "无法检查 SD 分区: %s", strerror(errno));
+        return;
+    }
+    if (!S_ISBLK(st.st_mode)) {
+        set_error(format, "SD 分区不是块设备");
+        return;
+    }
+    int fd = open(format->target_partition, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (!partition_pending(format))
+            set_error(format, "无法打开 SD 分区: %s", strerror(errno));
+        return;
+    }
+    if (format->phase == SD_FORMAT_MOUNTING) {
+        if (!disk_matches(fd, format->diskseq))
+            set_error(format, "SD 卡已更换或不可用，请返回重新确认");
+        else
+            mount_partition(format);
+    } else {
+        (void)spawn_fat(format, fd);
+    }
+    close(fd);
+}
+
 static void after_child(sd_format_t *format, int child_kind)
 {
     if (child_kind == CHILD_FDISK) {
-        int fd = open(SD_DEVICE, O_RDONLY | O_CLOEXEC);
-        if (!disk_matches(fd, format->diskseq)) {
-            if (fd >= 0) close(fd);
-            set_error(format, "SD 卡已更换或不可用，请返回重新确认");
-            return;
-        }
-        if (ioctl(fd, BLKRRPART) != 0) {
-            if (fd >= 0) close(fd);
-            set_error(format, "BLKRRPART 失败: %s", strerror(errno));
-            return;
-        }
-        close(fd);
+        /* BusyBox fdisk returns success only after its own BLKRRPART.
+         * A second scan races mdev's queued remove/add for the same p1. */
+        if (!same_card(format, SD_DEVICE)) return;
         format->phase = SD_FORMAT_WAITING_PARTITION;
         format->progress = 40U;
         format->deadline_ms = monotonic_ms() + 10000;
     } else if (child_kind == CHILD_MKFS_FAT) {
-        if (!same_card(format, format->target_partition)) return;
         format->phase = SD_FORMAT_MOUNTING;
         format->progress = 85U;
-        if (mkdir(SD_MOUNTPOINT, 0755) != 0 && errno != EEXIST) {
-            set_error(format, "无法创建 /sd: %s", strerror(errno));
-        } else if (mount(format->target_partition, SD_MOUNTPOINT, "vfat",
-                         MS_NOATIME | MS_RDONLY, "utf8=1") != 0) {
-            set_error(format, "挂载 /sd 失败: %s", strerror(errno));
-        } else if (!same_card(format, format->target_partition)) {
-            (void)umount2(SD_MOUNTPOINT, MNT_DETACH);
-        } else if (mount(NULL, SD_MOUNTPOINT, NULL, MS_REMOUNT | MS_NOATIME, NULL) != 0) {
-            set_error(format, "无法切换到读写挂载: %s", strerror(errno));
-            (void)umount2(SD_MOUNTPOINT, MNT_DETACH);
-        } else {
-            format->phase = SD_FORMAT_POPULATING;
-            format->progress = 90U;
-            if (populate_without_marker() != 0) {
-                set_error(format, "创建 app/assets/README 失败: %s", strerror(errno));
-            } else if (!refresh_wanted(format)) {
-                finalize(format);
-            } else if (spawn_refresh(format) != 0) {
-                set_error(format, "无法刷新 MTP");
-            }
-        }
+        format->deadline_ms = monotonic_ms() + 10000;
     } else if (child_kind == CHILD_REFRESH) {
         finalize(format);
     }
+}
+
+static void child_error(sd_format_t *format, int kind, int status)
+{
+    const char *path = kind == CHILD_FDISK ? format->fdisk_path :
+                       kind == CHILD_MKFS_FAT ? format->fat_tool_path : format->refresh_path;
+    const char *tool = strrchr(path, '/');
+    char detail[192];
+    ssize_t n;
+    do {
+        n = read(format->child_stderr, detail, sizeof(detail) - 1);
+    } while (n < 0 && errno == EINTR);
+    while (n > 0 && isspace((unsigned char)detail[n - 1])) --n;
+    detail[n > 0 ? n : 0] = '\0';
+    if (!same_card(format, SD_DEVICE)) return;
+    set_error(format, "%s %s %d%s%s", tool ? tool + 1 : path,
+              WIFEXITED(status) ? "退出码" : "终止信号",
+              WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status),
+              n > 0 ? "\n" : "", detail);
 }
 
 void sd_format_poll(sd_format_t *format)
@@ -846,39 +924,25 @@ void sd_format_poll(sd_format_t *format)
     pid_t waited;
     int child_kind;
     if (format == NULL || sd_format_finished(format)) return;
-    if (format->phase == SD_FORMAT_WAITING_PARTITION) {
-        struct stat partition_status;
-        if (!same_card(format, SD_DEVICE)) return;
-        if (stat(format->target_partition, &partition_status) == 0 &&
-            S_ISBLK(partition_status.st_mode)) {
-            /* 旧的 sd-hotplug 可能已经把还没 mkfs 的分区挂上了。 */
-            if (umount2(SD_MOUNTPOINT, MNT_DETACH) != 0 &&
-                errno != EINVAL && errno != ENOENT) {
-                set_error(format, "卸掉热插拔抢挂的 /sd 失败: %s", strerror(errno));
-                return;
-            }
-            (void)spawn_fat(format);
-        } else if (monotonic_ms() >= format->deadline_ms) {
-            set_error(format, "等待 SD 分区节点超时");
-        }
+    if (format->phase == SD_FORMAT_WAITING_PARTITION || format->phase == SD_FORMAT_MOUNTING) {
+        poll_partition(format);
         return;
     }
     if (format->child_pid <= 0) return;
     waited = waitpid(format->child_pid, &status, WNOHANG);
     if (waited == 0) return;
-    if (waited < 0) {
-        if (errno != EINTR) set_error(format, "waitpid 失败: %s", strerror(errno));
-        return;
-    }
+    if (waited < 0 && errno == EINTR) return;
     child_kind = format->child_kind;
     format->child_pid = -1;
     format->child_kind = CHILD_NONE;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        if (same_card(format, SD_DEVICE))
-            set_error(format, "外部工具执行失败（wait 状态 %d）", status);
-        return;
+    if (waited < 0) {
+        set_error(format, "waitpid 失败: %s", strerror(errno));
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        child_error(format, child_kind, status);
     }
-    after_child(format, child_kind);
+    close(format->child_stderr);
+    format->child_stderr = -1;
+    if (!sd_format_finished(format)) after_child(format, child_kind);
 }
 
 bool sd_format_cancel(sd_format_t *format)
