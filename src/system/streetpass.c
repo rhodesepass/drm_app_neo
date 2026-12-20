@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <epass_pass_inbox.h>
 
 #ifndef EPASS_PC_TARGET
 #include <sys/file.h>
@@ -23,17 +24,6 @@
 #define BMC_UNREAD_SYSFS "/sys/class/power_supply/epass-bmc/ble_pass_unread"
 #define BMC_BLE_LOCK     "/run/epble.lock"
 #endif
-
-static uint16_t sp_crc16(const uint8_t *data, size_t len)
-{
-    uint16_t crc = 0xffffu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= (uint16_t)data[i] << 8;
-        for (unsigned b = 0; b < 8; ++b)
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
-    }
-    return crc;
-}
 
 static size_t sanitize_utf8(const char *in, size_t max_bytes, char *out)
 {
@@ -102,7 +92,9 @@ static size_t b64_decode(const char *s, size_t slen, uint8_t *out, size_t cap)
         int a = b64_val(s[i]), b = b64_val(s[i + 1]);
         int c = s[i + 2] == '=' ? -2 : b64_val(s[i + 2]);
         int d = s[i + 3] == '=' ? -2 : b64_val(s[i + 3]);
-        if (a < 0 || b < 0 || c == -1 || d == -1) return 0;
+        if (a < 0 || b < 0 || c == -1 || d == -1 ||
+            (c == -2 && d != -2) || ((c == -2 || d == -2) && i + 4u != slen))
+            return 0;
         uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) |
                      ((uint32_t)(c > 0 ? c : 0) << 6) | (uint32_t)(d > 0 ? d : 0);
         if (o >= cap) return 0;
@@ -188,47 +180,18 @@ static size_t pack_card_frame(const uint8_t peer_id[8], const streetpass_card_t 
     memcpy(out_frame + 2, peer_id, 8);
     memcpy(out_frame + 10, body, body_len);
     size_t flen = 10u + body_len + 2u;
-    uint16_t crc = sp_crc16(out_frame, flen - 2u);
+    uint16_t crc = pass_crc16(out_frame, flen - 2u);
     out_frame[flen - 2u] = (uint8_t)(crc & 0xffu);
     out_frame[flen - 1u] = (uint8_t)(crc >> 8);
     return flen;
 }
 
-static bool unpack_card_frame(const uint8_t *frame, size_t flen, streetpass_card_t *out)
+static enum pass_result unpack_card_frame(const uint8_t *frame, size_t flen, streetpass_card_t *out)
 {
-    if (!frame || !out || flen < 14 || flen > 480 || frame[0] != 0x02u) return false;
-    uint16_t crc = sp_crc16(frame, flen - 2u);
-    uint16_t got = (uint16_t)frame[flen - 2u] | ((uint16_t)frame[flen - 1u] << 8);
-    if (crc != got) return false;
-
     uint8_t body[468];
-    size_t body_len = 0;
-    if (frame[1] & 0x02u) {
-        z_stream zs;
-        memset(&zs, 0, sizeof(zs));
-        if (inflateInit2(&zs, -15) != Z_OK) return false;
-        zs.next_in = (Bytef *)(frame + 10);
-        zs.avail_in = (uInt)(flen - 12u);
-        zs.next_out = body;
-        zs.avail_out = sizeof(body);
-        int zr = inflate(&zs, Z_FINISH);
-        body_len = zs.total_out;
-        inflateEnd(&zs);
-        if (zr != Z_STREAM_END) return false;
-    } else {
-        body_len = flen - 12u;
-        if (body_len > sizeof(body)) return false;
-        memcpy(body, frame + 10, body_len);
-    }
-
-    if (body_len < 5u) return false;
-    uint8_t icon_kind = body[0];
-    uint8_t nlen = body[1];
-    uint8_t blen = body[2];
-    size_t icon_bytes = (icon_kind == 1u) ? 264u : ((icon_kind == 0u) ? 2u : 0u);
-    if (!icon_bytes || !nlen || nlen > 48u || blen >= sizeof(out->bio) ||
-        3u + nlen + blen + icon_bytes != body_len)
-        return false;
+    enum pass_result result = pass_decode_body(frame, flen, body);
+    if (result != PASS_OK) return result;
+    uint8_t icon_kind = body[0], nlen = body[1], blen = body[2];
 
     memset(out, 0, sizeof(*out));
     for (int i = 0; i < 8; ++i)
@@ -240,7 +203,7 @@ static bool unpack_card_frame(const uint8_t *frame, size_t flen, streetpass_card
     memcpy(tmp_b, body + 3 + nlen, blen); tmp_b[blen] = '\0';
     sanitize_utf8(tmp_n, 48, out->name);
     sanitize_utf8(tmp_b, 240, out->bio);
-    if (!out->name[0]) return false;
+    if (!out->name[0]) return PASS_INVALID_BODY;
 
     const uint8_t *icon = body + 3 + nlen + blen;
     out->icon_kind = icon_kind;
@@ -252,7 +215,7 @@ static bool unpack_card_frame(const uint8_t *frame, size_t flen, streetpass_card
         out->preset_id = (uint16_t)icon[0] | ((uint16_t)icon[1] << 8);
         build_preset_emblem(out->preset_id, out->palette, out->pixels);
     }
-    return true;
+    return PASS_OK;
 }
 
 #ifndef EPASS_PC_TARGET
@@ -483,11 +446,10 @@ static bool parse_inbox_line(const char *line, streetpass_card_t *out, bool *del
     return out->name[0] != '\0';
 }
 
-static bool save_inbox_cards(const streetpass_card_t *cards, int count)
+static bool save_inbox_cards(const streetpass_card_t *cards, int count, int dir)
 {
     ensure_store_dir();
     const char *tmp_path = SP_STORE_DIR "/inbox.jsonl.tmp";
-    const char *final_path = SP_STORE_DIR "/inbox.jsonl";
     FILE *f = fopen(tmp_path, "w");
     if (!f) return false;
 
@@ -496,40 +458,37 @@ static bool save_inbox_cards(const streetpass_card_t *cards, int count)
         const streetpass_card_t *c = &cards[i];
         cJSON *obj = cJSON_CreateObject();
         if (!obj) { ok = false; break; }
-        cJSON_AddStringToObject(obj, "peer_id", c->peer_id);
-        cJSON_AddStringToObject(obj, "name", c->name);
-        cJSON_AddStringToObject(obj, "bio", c->bio);
-        cJSON_AddNumberToObject(obj, "ts", c->ts);
-        cJSON_AddNumberToObject(obj, "count", c->count);
-        cJSON_AddNumberToObject(obj, "unread", c->unread);
-        cJSON_AddNumberToObject(obj, "last_seq", c->last_seq);
-        cJSON_AddNumberToObject(obj, "last_count", c->last_count);
-        cJSON_AddNumberToObject(obj, "span_m", c->span_m);
-        cJSON_AddNumberToObject(obj, "rssi", c->rssi);
-        cJSON_AddNumberToObject(obj, "awake", c->awake ? 1 : 0);
-        cJSON_AddNumberToObject(obj, "icon_kind", c->icon_kind);
-        if (c->icon_kind == 1) {
-            cJSON *pal = cJSON_CreateArray();
-            for (int k = 0; k < 4; ++k)
-                cJSON_AddItemToArray(pal, cJSON_CreateNumber(c->palette[k]));
-            cJSON_AddItemToObject(obj, "palette", pal);
+        ok = cJSON_AddStringToObject(obj, "peer_id", c->peer_id) &&
+             cJSON_AddStringToObject(obj, "name", c->name) &&
+             cJSON_AddStringToObject(obj, "bio", c->bio) &&
+             cJSON_AddNumberToObject(obj, "ts", c->ts) &&
+             cJSON_AddNumberToObject(obj, "count", c->count) &&
+             cJSON_AddNumberToObject(obj, "unread", c->unread) &&
+             cJSON_AddNumberToObject(obj, "last_seq", c->last_seq) &&
+             cJSON_AddNumberToObject(obj, "last_count", c->last_count) &&
+             cJSON_AddNumberToObject(obj, "span_m", c->span_m) &&
+             cJSON_AddNumberToObject(obj, "rssi", c->rssi) &&
+             cJSON_AddNumberToObject(obj, "awake", c->awake ? 1 : 0) &&
+             cJSON_AddNumberToObject(obj, "icon_kind", c->icon_kind);
+        if (ok && c->icon_kind == 1) {
+            cJSON *pal = cJSON_AddArrayToObject(obj, "palette");
+            ok = pal != NULL;
+            for (int k = 0; ok && k < 4; ++k)
+                ok = cJSON_AddItemToArray(pal, cJSON_CreateNumber(c->palette[k]));
             char px_hex[513];
             for (int k = 0; k < 256; ++k)
                 snprintf(px_hex + k * 2, 3, "%02x", c->pixels[k]);
-            cJSON_AddStringToObject(obj, "pixels", px_hex);
+            ok = ok && cJSON_AddStringToObject(obj, "pixels", px_hex);
         } else {
-            cJSON_AddNumberToObject(obj, "preset_id", c->preset_id);
+            ok = ok && cJSON_AddNumberToObject(obj, "preset_id", c->preset_id);
         }
-        char *printed = cJSON_PrintUnformatted(obj);
+        char *printed = ok ? cJSON_PrintUnformatted(obj) : NULL;
         ok = printed && fprintf(f, "%s\n", printed) >= 0;
         free(printed);
         cJSON_Delete(obj);
         if (!ok) break;
     }
-    ok = ok && !fflush(f) && !fsync(fileno(f));
-    if (!fclose(f) && ok && !rename(tmp_path, final_path)) return true;
-    unlink(tmp_path);
-    return false;
+    return pass_publish(f, ok, "inbox.jsonl.tmp", "inbox.jsonl", dir);
 }
 
 static uint32_t add_count(uint32_t a, uint32_t b)
@@ -578,7 +537,7 @@ static int merge_encounter(streetpass_card_t *cards, int n, streetpass_card_t *e
     return n;
 }
 
-static int read_inbox(streetpass_card_t *cards)
+static int read_inbox(streetpass_card_t *cards, bool strict)
 {
     FILE *f = fopen(SP_STORE_DIR "/inbox.jsonl", "r");
     if (!f) return errno == ENOENT ? 0 : -1;
@@ -589,6 +548,11 @@ static int read_inbox(streetpass_card_t *cards)
         bool delta;
         if (parse_inbox_line(line, &parsed, &delta))
             n = merge_encounter(cards, n, &parsed, delta);
+        else if (strict) {
+            // Never overwrite unreadable history, including cJSON allocation failures.
+            n = -1;
+            break;
+        }
     }
     if (ferror(f)) n = -1;
     fclose(f);
@@ -601,7 +565,7 @@ int streetpass_load_inbox(streetpass_card_t *out, int max_items)
     streetpass_card_t *cards = max_items >= STREETPASS_MAX_INBOX
         ? out : malloc(STREETPASS_MAX_INBOX * sizeof(*cards));
     if (!cards) return 0;
-    int n = read_inbox(cards);
+    int n = read_inbox(cards, false);
     if (n < 0) n = 0;
     if (n > max_items) n = max_items;
     if (cards != out) {
@@ -615,7 +579,7 @@ uint32_t streetpass_unread_count(void)
 {
     streetpass_card_t *cards = malloc(STREETPASS_MAX_INBOX * sizeof(*cards));
     if (!cards) return 0;
-    int n = read_inbox(cards);
+    int n = read_inbox(cards, false);
     uint32_t unread = 0;
     for (int i = 0; i < n; ++i)
         unread = add_count(unread, cards[i].unread);
@@ -637,7 +601,9 @@ bool streetpass_mark_read(streetpass_card_t *cards, int total, int first, int ro
     // 翻页前 epnbmc 可能已追加记录，不能用旧页面覆盖名册。
     streetpass_card_t *latest = malloc(STREETPASS_MAX_INBOX * sizeof(*latest));
     if (!latest) return false;
-    int n = read_inbox(latest);
+    int dir = pass_lock_store(SP_STORE_DIR);
+    if (dir < 0) { free(latest); return false; }
+    int n = read_inbox(latest, true);
     for (int i = first; i < first + rows; ++i) {
         for (int j = 0; j < n; ++j) {
             if (strcmp(latest[j].peer_id, cards[i].peer_id)) continue;
@@ -648,7 +614,8 @@ bool streetpass_mark_read(streetpass_card_t *cards, int total, int first, int ro
             break;
         }
     }
-    bool ok = n >= 0 && save_inbox_cards(latest, n);
+    bool ok = n >= 0 && save_inbox_cards(latest, n, dir);
+    close(dir);
     free(latest);
     if (ok) {
         for (int i = first; i < first + rows; ++i) cards[i].unread = 0;
@@ -674,40 +641,49 @@ int streetpass_sync_inbox(void)
 {
     streetpass_card_t *cards = malloc(STREETPASS_MAX_INBOX * sizeof(*cards));
     if (!cards) return -1;
-    int total = read_inbox(cards);
-    if (total < 0) { free(cards); return -1; }
-
-    uint32_t ack = 0;
+    ensure_store_dir();
+    int dir = pass_lock_store(SP_STORE_DIR);
+    if (dir < 0) { free(cards); return -1; }
+    int total = read_inbox(cards, true);
     int synced = 0;
+    uint32_t ack = 0;
     char cmd[64], reply[2048];
+    if (total < 0) goto failed;
     for (int round = 0; round < 128; ++round) {
         snprintf(cmd, sizeof(cmd), "ble-pass-pop %u", ack);
-        if (!sp_ble_exchange(cmd, reply, sizeof(reply))) {
-            if (!synced) synced = -1;
-            break;
-        }
+        if (!sp_ble_exchange(cmd, reply, sizeof(reply))) goto failed;
         cJSON *root = cJSON_Parse(reply);
         cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
-        if (!cJSON_IsArray(items) || !cJSON_GetArraySize(items)) {
+        if (!cJSON_IsArray(items)) {
             cJSON_Delete(root);
-            break;
+            goto failed;
         }
         int batch = 0;
         uint32_t next = ack;
         cJSON *it;
         cJSON_ArrayForEach(it, items) {
             uint32_t seq = json_unsigned(it, "seq", 0);
-            if (!seq) continue;
-            next = seq;
+            uint32_t ts = json_unsigned(it, "ts", 0);
             cJSON *jb64 = cJSON_GetObjectItemCaseSensitive(it, "b64");
-            if (!cJSON_IsString(jb64) || !jb64->valuestring) continue;
+            if (seq <= next || !cJSON_IsString(jb64) || !jb64->valuestring) break;
 
             uint8_t frame[480];
             size_t flen = b64_decode(jb64->valuestring, strlen(jb64->valuestring), frame, sizeof(frame));
             streetpass_card_t incoming;
-            if (!unpack_card_frame(frame, flen, &incoming)) continue;
-            incoming.ts = json_unsigned(it, "ts", 0);
-            if (!incoming.ts) incoming.ts = (uint32_t)time(NULL);
+            enum pass_result result = unpack_card_frame(frame, flen, &incoming);
+            if (result == PASS_RETRY) break;
+            if (result == PASS_INVALID_BODY) {
+                if (!pass_quarantine(dir, seq, ts, frame, flen)) break;
+                next = seq;
+                continue;
+            }
+            // Preserve the original fallback timestamp across ACK retries.
+            if (!ts) {
+                for (int i = 0; i < total; ++i)
+                    if (cards[i].last_seq == seq && !strcmp(cards[i].peer_id, incoming.peer_id))
+                        ts = cards[i].ts;
+            }
+            incoming.ts = ts ? ts : (uint32_t)time(NULL);
             incoming.count = json_unsigned(it, "count", 1);
             incoming.span_m = json_unsigned(it, "span_m", 0);
             incoming.last_seq = seq;
@@ -715,17 +691,21 @@ int streetpass_sync_inbox(void)
             incoming.rssi = cJSON_IsNumber(rssi) ? rssi->valueint : -65;
             total = merge_encounter(cards, total, &incoming, true);
             ++batch;
+            next = seq;
         }
+        bool complete = it == NULL;
         cJSON_Delete(root);
-        // 下一轮 pop 会从 BMC 移除已确认的记录，先把名册与未读数一起提交。
-        if (batch && !save_inbox_cards(cards, total)) {
-            if (!synced) synced = -1;
-            break;
-        }
+        // Preserve the entire uncommitted batch for redelivery on any failure.
+        if (!complete || (batch && !save_inbox_cards(cards, total, dir))) goto failed;
         synced += batch;
         if (next == ack) break;
         ack = next;
     }
+    goto done;
+failed:
+    if (!synced) synced = -1;
+done:
+    close(dir);
     free(cards);
     return synced;
 }
@@ -802,7 +782,7 @@ bool streetpass_get_own_card(streetpass_card_t *out)
     if (cJSON_IsTrue(cfg) && cJSON_IsString(jb64) && jb64->valuestring) {
         uint8_t frame[480];
         size_t flen = b64_decode(jb64->valuestring, strlen(jb64->valuestring), frame, sizeof(frame));
-        ok = unpack_card_frame(frame, flen, out);
+        ok = unpack_card_frame(frame, flen, out) == PASS_OK;
     }
     cJSON_Delete(root);
     return ok;
@@ -920,13 +900,16 @@ bool streetpass_delete_peer(const char *peer_id, bool also_block)
 
     streetpass_card_t *cards = calloc(STREETPASS_MAX_INBOX, sizeof(*cards));
     if (!cards) return false;
-    int total = streetpass_load_inbox(cards, STREETPASS_MAX_INBOX);
+    int dir = pass_lock_store(SP_STORE_DIR);
+    if (dir < 0) { free(cards); return false; }
+    int total = read_inbox(cards, true);
     int out_n = 0;
     for (int i = 0; i < total; ++i) {
         if (strcmp(cards[i].peer_id, peer_id) != 0)
             cards[out_n++] = cards[i];
     }
-    bool ok = save_inbox_cards(cards, out_n);
+    bool ok = total >= 0 && save_inbox_cards(cards, out_n, dir);
+    close(dir);
     free(cards);
     return ok;
 }
@@ -936,6 +919,8 @@ bool streetpass_clear_inbox(void)
     char reply[1024];
     (void)sp_ble_exchange("ble-pass-clear", reply, sizeof(reply));
     unlink(SP_STORE_DIR "/inbox.jsonl");
+    unlink(SP_STORE_DIR "/rejected.jsonl");
+    unlink(SP_STORE_DIR "/rejected.jsonl.tmp");
     return true;
 }
 
@@ -944,6 +929,8 @@ void streetpass_factory_reset(void)
     char reply[1024];
     (void)sp_ble_exchange("ble-pass-reset", reply, sizeof(reply));
     unlink(SP_STORE_DIR "/inbox.jsonl");
+    unlink(SP_STORE_DIR "/rejected.jsonl");
+    unlink(SP_STORE_DIR "/rejected.jsonl.tmp");
     unlink(SP_STORE_DIR "/peer_id");
     unlink(BADGE_LIBRARY_FILE);
     unlink(BADGE_LIBRARY_FILE ".tmp");

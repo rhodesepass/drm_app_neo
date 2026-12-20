@@ -47,7 +47,9 @@ typedef struct {
     unsigned int progress;
     bool destructive;
     bool capable;
+    uint64_t diskseq;
     pid_t child_pid;
+    int child_stderr;
     int child_kind;
     int64_t deadline_ms;
     const char *target_partition;

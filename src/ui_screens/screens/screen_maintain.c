@@ -241,13 +241,13 @@ static void confirm_proceed(void)
         return;
     }
     if (ui.page == MAINTAIN_FACTORY) {
-#if !EPASS_PLATFORM_F1C
-        bmc_ble_factory_reset();
-#endif
         if (factory_reset_arm(&ui.reset, error, sizeof(error)) != 0) {
             show_text("无法恢复出厂", error);
             return;
         }
+#if !EPASS_PLATFORM_F1C
+        bmc_ble_factory_reset();
+#endif
         reboot_now("恢复出厂已排定，下次开机时执行。");
         return;
     }

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -122,18 +123,35 @@ const char *factory_reset_reason(const factory_reset_t *state)
 
 int factory_reset_write_marker(const char *path, char *error, size_t error_size)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) {
+    /* Only the final name arms preinit. Never publish a failed write. */
+    char *temporary = malloc(strlen(path) + sizeof(".XXXXXX"));
+    if (temporary == NULL) {
         set_error(error, error_size, "创建标志失败");
         return -1;
     }
-    /* 紧接着就要 reboot, 只留在页缓存里的标志等于没写 */
-    if (fsync(fd) != 0) {
-        set_error(error, error_size, "标志落盘失败");
-        close(fd);
+    sprintf(temporary, "%s.XXXXXX", path);
+    int fd = mkstemp(temporary);
+    if (fd < 0) {
+        set_error(error, error_size, "创建标志失败");
+        free(temporary);
         return -1;
     }
-    close(fd);
+    int failed = fsync(fd) != 0;
+    int saved = errno;
+    if (close(fd) != 0 && !failed) {
+        saved = errno;
+        failed = 1;
+    }
+    if (failed || rename(temporary, path) != 0) {
+        if (!failed) saved = errno;
+        unlink(temporary);
+        free(temporary);
+        errno = saved;
+        set_error(error, error_size, "标志落盘失败");
+        return -1;
+    }
+    /* reboot_now() syncs the rename before requesting reboot. */
+    free(temporary);
     return 0;
 }
 
