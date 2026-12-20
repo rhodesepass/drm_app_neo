@@ -1,7 +1,11 @@
 #include "screen_streetpass.h"
 
 #include "badge_editor.h"
+#ifdef EPASS_RADIO
+#include <epass_ime.h>
+#else
 #include "card_input.h"
+#endif
 #include "screen_clock.h"
 #include "screen_common.h"
 #include "screen_manager.h"
@@ -80,7 +84,9 @@ static struct {
     bool have_status, have_own_card;
     streetpass_card_t draft;
     int edit_focus;
+#ifndef EPASS_RADIO
     card_input_t input;
+#endif
     badge_editor_t painter;
     lv_obj_t *studio, *grid, *cursor, *swatch[4], *brush, *tools[BADGE_TOOLS], *guide;
     lv_obj_t *confirm[2];
@@ -183,36 +189,49 @@ static void show_row(int i, const char *name, const char *value, bool focused)
 
 static void render_editor(void)
 {
-    bool rename = ui.view == SP_VIEW_RENAME;
-    bool typing = ui.view == SP_VIEW_INPUT || rename;
-    bool name = ui.edit_focus == EDIT_NAME;
     int local = badge_library_find(&ui.library, &ui.draft);
     int preset = streetpass_badge_index(&ui.draft);
     const char *badge = local >= 0 ? ui.library.items[local].name :
                         preset >= 0 ? streetpass_preset_name(preset) : "自定义";
     const char *labels[] = {"昵称", "签名", "选择徽章", "绘制徽章", "保存名片", "取消编辑"};
     const char *values[] = {ui.draft.name, ui.draft.bio[0] ? ui.draft.bio : "未填写", badge, "›", "›", "‹"};
-    int count = typing ? card_input_count(&ui.input) : EDIT_CANCEL + 1;
-    int focus = typing ? card_input_index(&ui.input) : ui.edit_focus;
-    int start = LV_CLAMP(0, focus - 2, LV_MAX(0, count - SP_VISIBLE_ROWS));
-    if (!rename) paint_mini_badge(&ui.draft);
-    set_text(ui.title, rename ? "徽章重命名" : typing ? (name ? "编辑昵称" : "编辑签名") : "编辑名片");
+    int count = EDIT_CANCEL + 1, focus = ui.edit_focus;
+    const char *hint = "轻触选择，长按取消";
+    const char *preview = NULL;
+#ifndef EPASS_RADIO
+    bool rename = ui.view == SP_VIEW_RENAME;
+    bool typing = ui.view == SP_VIEW_INPUT || rename;
     if (typing) {
+        count = card_input_count(&ui.input);
+        focus = card_input_index(&ui.input);
+        preview = ui.input.text;
+        hint = card_input_hint(&ui.input);
+        if (!rename) paint_mini_badge(&ui.draft);
+        set_text(ui.title, rename ? "徽章重命名" : ui.edit_focus == EDIT_NAME ? "编辑昵称" : "编辑签名");
         lv_label_set_text_fmt(ui.sub_line, "%d / %d 字节", (int)strlen(ui.input.text), (int)ui.input.limit);
-    } else {
+    } else
+#endif
+    {
+        paint_mini_badge(&ui.draft);
+        set_text(ui.title, "编辑名片");
         set_text(ui.sub_line, "开启擦身后，附近的通行证可收到名片");
     }
+    int start = LV_CLAMP(0, focus - 2, LV_MAX(0, count - SP_VISIBLE_ROWS));
     for (int i = 0; i < SP_VISIBLE_ROWS; ++i) {
         int idx = start + i;
         if (idx >= count) {
             lv_obj_add_flag(ui.row[i], LV_OBJ_FLAG_HIDDEN);
             continue;
         }
+#ifndef EPASS_RADIO
         char buf[32];
         const char *label = typing ? card_input_label(&ui.input, idx, buf) : labels[idx];
         show_row(i, label, typing ? "" : values[idx], idx == focus);
+#else
+        show_row(i, labels[idx], values[idx], idx == focus);
+#endif
     }
-    const char *preview = typing ? ui.input.text :
+    if (!preview) preview =
         focus == EDIT_NAME ? ui.draft.name : focus == EDIT_BIO ? ui.draft.bio :
         focus == EDIT_BADGE ? "从徽章库选择，或点「+」新建。\n超长按我的徽章可以移动、改名或删除。" :
         focus == EDIT_DRAW ? "修改当前徽章，完成后另存到徽章库。\n原图保留。" :
@@ -222,7 +241,7 @@ static void render_editor(void)
     set_text(ui.note, *preview ? preview : "尚未填写");
     lv_obj_update_layout(ui.note);
     lv_obj_set_y(ui.note, LV_MIN(0, lv_obj_get_height(lv_obj_get_parent(ui.note)) - lv_obj_get_height(ui.note)));
-    set_text(ui.hint, typing ? card_input_hint(&ui.input) : "轻触选择，长按取消");
+    set_text(ui.hint, hint);
     lv_label_set_text_fmt(ui.count, "%d / %d", focus + 1, count);
 }
 
@@ -733,12 +752,41 @@ void screen_streetpass_extra_hold(void)
     render();
 }
 
+#ifdef EPASS_RADIO
+static bool card_output(void *ctx, ime_event_t event, const char *text)
+{
+    (void)ctx;
+    if (event == IME_DONE) {
+        if (ui.view == SP_VIEW_PICKER) {
+            if (!badge_library_rename(&ui.library,ui.selected,text)) return false;
+        } else if (ui.edit_focus == EDIT_NAME) {
+            if (!text[strspn(text," ")]) return false;
+            strcpy(ui.draft.name,text);
+        } else strcpy(ui.draft.bio,text);
+    }
+    lv_obj_remove_flag(ui.panel,LV_OBJ_FLAG_HIDDEN);
+    render();
+    return true;
+}
+
+static bool open_card_input(const char *title, const char *text, size_t limit)
+{
+    const char *reason = ui.view == SP_VIEW_PICKER ? "请检查重名、空名或存储空间" : "昵称不能为空";
+    if (!epass_ime_open(&(ime_config_t){.title=title,.initial=text,.limit=limit,.output=card_output,
+            .theme=ui_theme_is_dark() ? IME_SABLE : IME_LONE,.reject_hint=reason}))
+        return false;
+    lv_obj_add_flag(ui.panel,LV_OBJ_FLAG_HIDDEN);
+    return true;
+}
+#endif
+
 static void picker_key(uint32_t key)
 {
     int n = ui.library.count;
     int step = key == LV_KEY_LEFT ? -1 : 1;
     bool move = key == LV_KEY_LEFT || key == LV_KEY_RIGHT;
     const char *error = NULL;
+#ifndef EPASS_RADIO
     if (ui.view == SP_VIEW_RENAME) {
         if (move) card_input_move(&ui.input, step);
         else if (key == LV_KEY_ESC && card_input_back(&ui.input)) ui.view = SP_VIEW_PICKER;
@@ -749,7 +797,9 @@ static void picker_key(uint32_t key)
             }
             ui.view = SP_VIEW_PICKER;
         }
-    } else if (ui.view == SP_VIEW_MANAGE || ui.view == SP_VIEW_DELETE) {
+    } else
+#endif
+    if (ui.view == SP_VIEW_MANAGE || ui.view == SP_VIEW_DELETE) {
         if (move) {
             int last = ui.view == SP_VIEW_MANAGE ? MANAGE_CANCEL : 1;
             ui.action_focus = LV_CLAMP(0, ui.action_focus + step, last);
@@ -765,8 +815,13 @@ static void picker_key(uint32_t key)
                 switch (ui.action_focus) {
                 case MANAGE_MOVE: ui.moving_from = ui.selected; break;
                 case MANAGE_RENAME:
+#ifdef EPASS_RADIO
+                    if (open_card_input("徽章名称",ui.library.items[ui.selected].name,BADGE_NAME_BYTES)) return;
+                    error = "无法打开输入法";
+#else
                     card_input_begin(&ui.input, ui.library.items[ui.selected].name, BADGE_NAME_BYTES);
                     ui.view = SP_VIEW_RENAME;
+#endif
                     break;
                 case MANAGE_DELETE:
                     ui.action_focus = 0;
@@ -822,6 +877,7 @@ static void edit_key(uint32_t key)
 {
     int step = key == LV_KEY_LEFT ? -1 : 1;
     bool move = key == LV_KEY_LEFT || key == LV_KEY_RIGHT;
+#ifndef EPASS_RADIO
     if (ui.view == SP_VIEW_INPUT) {
         if (move) card_input_move(&ui.input, step);
         else if (key == LV_KEY_ESC && card_input_back(&ui.input))
@@ -835,16 +891,25 @@ static void edit_key(uint32_t key)
             strcpy(dest, ui.input.text);
             ui.view = SP_VIEW_EDIT;
         }
-    } else if (move) {
+    } else
+#endif
+    if (move) {
         ui.edit_focus = LV_CLAMP(EDIT_NAME, ui.edit_focus + step, EDIT_CANCEL);
     } else if (key == LV_KEY_ESC || (key == LV_KEY_ENTER && ui.edit_focus == EDIT_CANCEL)) {
         ui.view = SP_VIEW_MAIN;
     } else if (key == LV_KEY_ENTER) {
         if (ui.edit_focus == EDIT_NAME || ui.edit_focus == EDIT_BIO) {
             bool name = ui.edit_focus == EDIT_NAME;
+#ifdef EPASS_RADIO
+            if (open_card_input(name ? "昵称" : "签名",name ? ui.draft.name : ui.draft.bio,
+                                name ? sizeof(ui.draft.name)-1 : streetpass_bio_limit(&ui.draft))) return;
+            set_text(ui.note, "无法打开输入法");
+            return;
+#else
             card_input_begin(&ui.input, name ? ui.draft.name : ui.draft.bio,
                              name ? sizeof(ui.draft.name) - 1 : streetpass_bio_limit(&ui.draft));
             ui.view = SP_VIEW_INPUT;
+#endif
         } else if (ui.edit_focus == EDIT_BADGE) {
             open_picker(false);
         } else if (ui.edit_focus == EDIT_DRAW) {
@@ -1101,6 +1166,7 @@ void screen_streetpass_tick(void)
 
 static void on_enter(lv_event_t *e)
 {
+    lv_obj_remove_flag(ui.panel,LV_OBJ_FLAG_HIDDEN);
     (void)e;
     lv_group_remove_all_objs(screens_group());
     ui.view = SP_VIEW_MAIN;

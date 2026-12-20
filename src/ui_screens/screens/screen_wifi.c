@@ -1,4 +1,5 @@
 #include "media_ui.h"
+#include <epass_ime.h>
 #include "screen_common.h"
 #include "ui_metrics.h"
 #include "ui/font_registry.h"
@@ -26,9 +27,9 @@ struct epnetwork_ui {
     lv_obj_t *root, *title, *summary, *notice, *hint, *qr;
     lv_obj_t *rows[6], *names[6], *values[6], *counter;
     enum page page;
-    int selected, group, count;
-    bool uppercase, working, status_valid, password_required, pending_tap;
-    bool pair_failed;
+    int selected, count;
+    bool working, status_valid, password_required, pending_tap;
+    bool pair_failed, open_input;
     epnetwork_lease_t lease;
     char saved[33], next_saved[33];
     enum code_mode code;
@@ -80,8 +81,8 @@ static bool start(epnetwork_ui_t *view, enum operation job)
 static void switch_page(epnetwork_ui_t *view, enum page page)
 {
     view->page = page;
+    view->open_input = page == SSID || page == PASSWORD;
     view->selected = page == MENU ? MENU_SCAN : 0;
-    view->group = -1;
     if (page == CODE) {
         view->code = PAIR_CODE;
         view->pair_failed = false;
@@ -89,36 +90,12 @@ static void switch_page(epnetwork_ui_t *view, enum page page)
     lv_label_set_text(view->notice, "");
 }
 
-static int key_group(int i)
-{
-    if (i < MEDIA_KEYBOARD_TAB) return i;
-    return i + 1;
-}
-
-static const char *item_label(void *opaque, int index, char *buffer, size_t size)
-{
-    epnetwork_ui_t *view = opaque;
-    if (view->page == MENU) return menu[index];
-    if (view->page == NETWORKS) {
-        if (index == view->count) return "手动输入网络";
-        return view->aps[index].ssid;
-    }
-    if (view->group >= 0) {
-        snprintf(buffer, size, "%c", media_keyboard_char(view->group, index, view->uppercase));
-        return buffer;
-    }
-    if (!index) return view->page == SSID ? "下一步" : "试连并保存";
-    return media_keyboard_group_label(key_group(index), view->uppercase, buffer, size);
-}
-
 static int items(const epnetwork_ui_t *view)
 {
     switch (view->page) {
     case MENU: return sizeof(menu) / sizeof(menu[0]);
     case NETWORKS: return view->count + 1;
-    case CODE: return 0;
-    default: return view->group < 0 ? media_keyboard_group_count() - 1 :
-                                    media_keyboard_char_count(view->group);
+    default: return 0;
     }
 }
 
@@ -136,11 +113,11 @@ static void render(epnetwork_ui_t *view)
     bool qr_ready = false;
     if (view->page == SSID) {
         title = "输入网络名称";
-        snprintf(summary, sizeof(summary), "%s", *view->ssid ? view->ssid : "使用字符菜单输入 SSID");
+        snprintf(summary, sizeof(summary), "%s", *view->ssid ? view->ssid : "");
     } else if (view->page == PASSWORD) {
         title = "输入 Wi-Fi 密码";
         snprintf(summary, sizeof(summary), "%s\n密码  %s", view->ssid,
-                 *view->password ? view->password : view->password_required ? "请选择字符" : "开放网络留空");
+                 *view->password ? "已输入" : view->password_required ? "" : "开放网络留空");
     } else if (view->page == NETWORKS) {
         title = "选择 2.4 GHz 网络";
         if (!view->count) strcpy(summary, "未发现附近网络，可手动输入。");
@@ -190,6 +167,7 @@ static void render(epnetwork_ui_t *view)
     lv_label_set_text(view->summary, summary);
     lv_label_set_text(view->hint, hint);
     bool editing = view->page == SSID || view->page == PASSWORD;
+    if (editing) lv_label_set_text(view->hint, view->working ? "" : "轻触重新输入 · 长按返回");
     int count = items(view);
     int first = LV_CLAMP(0, view->selected - 2, LV_MAX(0, count - 6));
     int top = editing ? 116 : 60;
@@ -201,12 +179,12 @@ static void render(epnetwork_ui_t *view)
         media_visible(view->rows[i], index < count);
         if (index >= count) continue;
         lv_obj_set_y(view->rows[i], S(top + 44*i));
-        char buf[96], value[32] = "›";
-        const char *name = item_label(view, index, buf, sizeof(buf));
+        char value[32] = "›";
+        const char *name = view->page == MENU ? menu[index] :
+            index == view->count ? "手动输入网络" : view->aps[index].ssid;
         if (view->page == MENU && index == MENU_EXIT) strcpy(value, "‹");
         if (view->page == NETWORKS && index < view->count)
             snprintf(value, sizeof(value), "%d dBm", view->aps[index].rssi);
-        if (editing && view->group >= 0) strcpy(value, "输入");
         lv_label_set_text(view->names[i], name);
         lv_label_set_text(view->values[i], value);
         hf_center_label(view->names[i], 10, 22);
@@ -270,7 +248,6 @@ static void complete(epnetwork_ui_t *view)
 static void manual_network(epnetwork_ui_t *view)
 {
     view->ssid[0] = view->password[0] = 0;
-    view->uppercase = false;
     view->password_required = false;
     switch_page(view, SSID);
 }
@@ -284,36 +261,24 @@ static void connect_network(epnetwork_ui_t *view)
     if (start(view, JOIN)) lv_label_set_text(view->notice, "正在试连，成功后保存并断开…");
 }
 
-static void edit(epnetwork_ui_t *view)
+static bool wifi_output(void *ctx, ime_event_t event, const char *text)
 {
-    char *value = view->page == SSID ? view->ssid : view->password;
-    size_t limit = view->page == SSID ? sizeof(view->ssid) - 1 : sizeof(view->password) - 1;
-    size_t length = strlen(value);
-    int index = view->selected;
-    if (view->group >= 0) {
-        if (length < limit) {
-            value[length] = media_keyboard_char(view->group, index, view->uppercase);
-            value[length + 1] = 0;
-        }
-        view->selected = view->group - 1;
-        view->group = -1;
-        return;
-    }
-    int group = key_group(index);
-    if (group == MEDIA_KEYBOARD_ENTER) {
-        if (view->page == PASSWORD) connect_network(view);
-        else if (*value) switch_page(view, PASSWORD);
-        else lv_label_set_text(view->notice, "请输入网络名称。");
-    } else if (group == MEDIA_KEYBOARD_BACKSPACE) {
-        if (length) value[length - 1] = 0;
-    } else if (group == MEDIA_KEYBOARD_SPACE) {
-        if (length < limit) { value[length] = ' '; value[length + 1] = 0; }
-    } else if (group == MEDIA_KEYBOARD_CASE) {
-        view->uppercase = !view->uppercase;
+    epnetwork_ui_t *view = ctx;
+    if (event == IME_CANCEL) {
+        memset(view->password,0,sizeof(view->password));
+        switch_page(view,MENU);
+    } else if (view->page == SSID) {
+        if (!*text) return false;
+        strcpy(view->ssid,text);
+        switch_page(view,PASSWORD);
     } else {
-        view->group = group;
-        view->selected = 0;
+        if ((view->password_required || *text) && strlen(text)<8) return false;
+        strcpy(view->password,text);
+        connect_network(view);
     }
+    media_visible(view->root,true);
+    render(view);
+    return true;
 }
 
 static bool epnetwork_ui_update(epnetwork_ui_t *view, media_action_t action)
@@ -342,10 +307,8 @@ static bool epnetwork_ui_update(epnetwork_ui_t *view, media_action_t action)
     }
     if (action == MEDIA_HOLD) {
         if (view->page == MENU) return false;
-        if (view->group >= 0) {
-            view->selected = view->group - 1;
-            view->group = -1;
-        } else switch_page(view, MENU);
+        if (view->page == PASSWORD) memset(view->password,0,sizeof(view->password));
+        switch_page(view, MENU);
     } else if ((action == MEDIA_UP || action == MEDIA_DOWN) && view->page == CODE &&
                view->code == PAIR_CODE) {
         view->pair_payload[0] = 0;
@@ -382,7 +345,6 @@ static bool epnetwork_ui_update(epnetwork_ui_t *view, media_action_t action)
                 strcpy(view->ssid, ap->ssid);
                 view->password[0] = 0;
                 view->password_required = ap->secured;
-                view->uppercase = false;
                 if (ap->secured) switch_page(view, PASSWORD);
                 else connect_network(view);
             }
@@ -394,7 +356,7 @@ static bool epnetwork_ui_update(epnetwork_ui_t *view, media_action_t action)
             lv_label_set_text(view->notice, "");
             view->pair_failed = false;
             break;
-        default: edit(view); break;
+        default: view->open_input = true; break;
         }
     }
     render(view);
@@ -471,6 +433,19 @@ lv_obj_t *screen_wifi_create(void)
 
 void screen_wifi_tick(void)
 {
+    if (active && active->open_input && !active->working && !epass_ime_active()) {
+        active->open_input = false;
+        bool password = active->page == PASSWORD;
+        if (epass_ime_open(&(ime_config_t){
+                .title=password ? "Wi-Fi 密码" : "网络名称",
+                .theme=ui_theme_is_dark() ? IME_SABLE : IME_LONE,
+                .reject_hint=password ? "密码至少需要 8 字节" : "网络名称不能为空",
+                .initial=password ? active->password : active->ssid,
+                .limit=password ? sizeof(active->password)-1 : sizeof(active->ssid)-1,
+                .english=true,.password=password,.ctx=active,.output=wifi_output}))
+            media_visible(active->root,false);
+        else lv_label_set_text(active->notice,"无法打开输入法");
+    }
     if (active && !epnetwork_ui_update(active, MEDIA_IDLE)) screen_show(SCREEN_SETTINGS);
 }
 

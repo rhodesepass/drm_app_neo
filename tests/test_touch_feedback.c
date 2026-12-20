@@ -140,6 +140,7 @@ SCREEN(warning)
 SCREEN(confirm)
 SCREEN(usbselect)
 bool screen_mainmenu_key(uint32_t key) { return false; }
+bool screen_about_key(uint32_t key) { return true; }
 bool screen_confirm_is_shutdown(void) { return false; }
 void screen_confirm_escape(void) {}
 void screen_usbselect_escape(void) {}

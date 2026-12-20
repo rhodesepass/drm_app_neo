@@ -288,7 +288,6 @@ set(EPASS_SOURCES
   src/ui_screens/screens/screen_clock.c
   src/ui_screens/screens/screen_bluetooth.c
   src/ui_screens/screens/screen_streetpass.c
-  src/ui_screens/screens/card_input.c
   src/ui_screens/screens/badge_editor.c
   src/ui_screens/screens/screen_packages.c
   src/ui_screens/screens/screen_fido.c
@@ -376,6 +375,8 @@ function(add_epass_target name screen_define)
   )
   if(EPASS_PLATFORM STREQUAL "d1s")
     target_sources(${name} PRIVATE src/render/video_d1s_buffers.c)
+  else()
+    target_sources(${name} PRIVATE src/ui_screens/screens/card_input.c)
   endif()
   epass_link_spine(${name})
   target_include_directories(${name} PRIVATE
@@ -422,7 +423,7 @@ function(add_epass_target name screen_define)
     srgnvdec::srgnvdec
   )
   if(NOT EPASS_PLATFORM_F1C)
-    pkg_check_modules(RADIO REQUIRED IMPORTED_TARGET epnetwork epass-app-common)
+    pkg_check_modules(RADIO REQUIRED IMPORTED_TARGET epnetwork epass-ime epass-app-common)
     target_compile_definitions(${name} PRIVATE EPASS_RADIO)
     target_sources(${name} PRIVATE src/ui/radio.c src/ui_screens/screens/screen_wifi.c)
     target_link_libraries(${name} PkgConfig::RADIO)
@@ -475,6 +476,7 @@ if(TARGET_PC)
 
   function(add_epass_pc_target name screen_define)
     add_executable(${name} ${EPASS_SOURCES}
+      src/ui_screens/screens/card_input.c
       # PC 后端：SDL 合成 + ffmpeg 解码 + SDL 键盘
       src/driver/drm_warpper_sdl.c
       src/driver/key_sdl.c

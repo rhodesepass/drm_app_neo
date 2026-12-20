@@ -15,7 +15,7 @@ static inline lv_obj_t *dialog_icon(lv_obj_t *panel, const char *glyph)
 static inline int dialog_choices_top(int count)
 {
     int height = count ? (count - 1) * UI_MENU_ROW_STEP + UI_MENU_ROW_HEIGHT : 0;
-    return UI_TOUCH_TOP + (UI_TOUCH_HEIGHT - height) / 2;
+    return UI_MENU_TOP + (UI_MENU_HEIGHT - height) / 2;
 }
 
 static inline void dialog_show(screen_id_t id, lv_obj_t *panel, void (*focus_choices)(void))

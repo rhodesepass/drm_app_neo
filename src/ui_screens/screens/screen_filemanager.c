@@ -62,11 +62,10 @@ static void refresh(void)
             hf_center_label(view.name[i], 35, 22);
         }
     }
-    const char *status = filemanager_status();
-    const char *path = filemanager_path();
-    if (*status) lv_label_set_text_fmt(view.path, "%s  %s", status, path);
-    else lv_label_set_text(view.path, path);
     lv_label_set_text_fmt(view.count, "%d / %d", selected + 1, count);
+    lv_obj_set_width(view.path, S(326 - 12 - 13 - 8) - lv_obj_get_self_width(view.count));
+    const char *status = filemanager_status();
+    lv_label_set_text(view.path, *status ? status : filemanager_path());
 }
 
 static void screen_event(lv_event_t *event)
@@ -91,11 +90,12 @@ lv_obj_t *screen_filemanager_create(void)
         lv_obj_set_height(view.name[i], S(24));
         lv_label_set_long_mode(view.name[i], LV_LABEL_LONG_DOT);
     }
-    view.path = hf_label(panel, 12, 422, 219, UI_FONT_META, "");
+    view.path = hf_label(panel, 12, 422, 0, UI_FONT_META, "");
     lv_obj_set_height(view.path, S(25));
     lv_label_set_long_mode(view.path, LV_LABEL_LONG_DOT);
-    view.count = hf_label(panel, 235, 423, 78, UI_FONT_META, "");
-    lv_obj_set_style_text_align(view.count, LV_TEXT_ALIGN_RIGHT, 0);
+    view.count = hf_label(panel, 0, 0, 0, UI_FONT_META, "");
+    lv_obj_set_width(view.count, LV_SIZE_CONTENT);
+    lv_obj_align(view.count, LV_ALIGN_TOP_RIGHT, -S(13), S(423));
     lv_obj_add_event_cb(view.root, screen_event, LV_EVENT_SCREEN_LOAD_START, NULL);
     lv_obj_add_event_cb(view.root, screen_event, LV_EVENT_SCREEN_UNLOADED, NULL);
     return view.root;

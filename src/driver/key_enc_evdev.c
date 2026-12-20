@@ -16,6 +16,9 @@
 #include "overlay/spine.h"
 #include "ui_screens/screen_manager.h"
 #include "ui_screens/screens/screen_confirm.h"
+#ifdef EPASS_RADIO
+#include <epass_ime.h>
+#endif
 
 
 #define BITS(n) (((n) + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long)))
@@ -193,6 +196,9 @@ static void scan_sources(key_enc_evdev_t *ctx)
 
 static void barrier(input_backend_t *b)
 {
+#ifdef EPASS_RADIO
+    epass_ime_interrupt();
+#endif
     screens_touch_feedback(false, 0, 0);
     b->pulse_count = 0;
     b->pressed = b->synthetic = false;
@@ -333,6 +339,14 @@ static void key_enc_evdev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
                     if (x < 0) x = 0;
                     if (x > 1023) x = 1023;
                     if (b->invert) x = 1023 - x;
+#ifdef EPASS_RADIO
+                    if (!b->muted && !b->shutdown && epass_ime_active()) {
+                        s->gesture = (touch_gesture_t){.blocked=s->contact};
+                        screens_touch_feedback(false,0,0);
+                        epass_ime_frame(s->contact,x,stale ? TOUCH_CANCEL : s->flags,stamp);
+                        continue;
+                    }
+#endif
                     int steps;
                     bool extra_hold = s->contact && !s->gesture.down && screens_supports_extra_hold();
                     input_action_t a = touch_gesture_frame(&s->gesture, s->contact, x,
@@ -389,6 +403,12 @@ static void key_enc_evdev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         if (!b->muted) {
             uint32_t tick = now_ms();
             action(b, power_gesture_tick(&s->power, tick));
+#ifdef EPASS_RADIO
+            if (s->touch && epass_ime_active() && !b->shutdown) {
+                epass_ime_tick(tick);
+                continue;
+            }
+#endif
             if (s->touch) {
                 touch_gesture_t *g = &s->gesture;
                 if (g->down && !g->blocked)

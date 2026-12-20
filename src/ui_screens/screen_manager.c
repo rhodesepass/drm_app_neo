@@ -17,6 +17,7 @@
 #include "screens/screen_filemanager.h"
 #include "screens/screen_settings.h"
 #ifdef EPASS_RADIO
+#include <epass_ime.h>
 #include "screens/screen_wifi.h"
 #endif
 #include "screens/screen_clock.h"
@@ -59,7 +60,7 @@ static screen_entry_t pages[SCREEN_COUNT] = {
     [SCREEN_SETTINGS] = {screen_settings_create, screen_settings_tick, screen_settings_key},
     [SCREEN_SYSINFO] = {screen_sysinfo_create, screen_sysinfo_tick, screen_sysinfo_key},
     [SCREEN_DISPLAYIMG] = {screen_displayimg_create, screen_displayimg_tick, screen_displayimg_key},
-    [SCREEN_ABOUT] = {screen_about_create},
+    [SCREEN_ABOUT] = {screen_about_create, NULL, screen_about_key},
     [SCREEN_SPINNER] = {screen_spinner_create},
     [SCREEN_WARNING] = {screen_warning_create},
     [SCREEN_CONFIRM] = {screen_confirm_create},
@@ -233,7 +234,7 @@ void screens_init(void)
     extra_fill = indicator(5, LV_OPA_COVER);
     lv_obj_set_align(extra_fill, LV_ALIGN_BOTTOM_MID);
     point = indicator(9, 255);
-    lv_obj_set_height(point, S(16));
+    lv_obj_set_height(point, S(UI_TOUCH_POINT));
 }
 
 static void touch_fade_step(void *obj, int32_t opacity_value)
@@ -281,13 +282,16 @@ void screens_touch_feedback(bool down, int position_raw, unsigned progress)
         unsigned second = LV_MIN(progress - first, 100u);
         lv_obj_set_height(fill, first * S(UI_TOUCH_HEIGHT) / 100);
         lv_obj_set_height(extra_fill, second * S(UI_TOUCH_HEIGHT) / 100);
-        lv_obj_set_y(point, position_raw * S(UI_TOUCH_HEIGHT - 16) / 1023);
+        lv_obj_set_y(point, position_raw * S(UI_TOUCH_HEIGHT - UI_TOUCH_POINT) / 1023);
     }
 }
 
 void screen_show(screen_id_t id)
 {
     if (ui_plane_fade_active() || (unsigned)id >= SCREEN_COUNT || current == id) return;
+#ifdef EPASS_RADIO
+    if (epass_ime_active()) epass_ime_close();
+#endif
     bool back = id == SCREEN_SPINNER || (id == SCREEN_MAINMENU && current != SCREEN_SPINNER);
     int direction = back ? -1 : 1;
     if (owned) {
@@ -374,6 +378,9 @@ void screens_power_long(void)
 
 bool screens_supports_extra_hold(void)
 {
+#ifdef EPASS_RADIO
+    if (epass_ime_active()) return false;
+#endif
     const screen_entry_t *page = &pages[current];
     return page->extra_hold && !ui_plane_fade_active() && !screen_confirm_is_shutdown() &&
            (!page->supports_extra_hold || page->supports_extra_hold());
@@ -386,12 +393,11 @@ void screens_extra_hold(void)
 
 bool screens_handle_key(uint32_t key)
 {
+#ifdef EPASS_RADIO
+    if (epass_ime_active()) return true;
+#endif
     if (ui_plane_fade_active() || screen_confirm_is_shutdown() || key == LV_KEY_END) return true;
     if (pages[current].key) return pages[current].key(key);
-    if (current == SCREEN_ABOUT) {
-        if (key == LV_KEY_ESC || key == LV_KEY_ENTER) screen_show(SCREEN_MAINMENU);
-        return true;
-    }
     if (current == SCREEN_SPINNER) {
         switch (key) {
         case LV_KEY_LEFT: case LV_KEY_RIGHT: screen_show(SCREEN_OPLIST); break;

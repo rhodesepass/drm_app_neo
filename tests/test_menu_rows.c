@@ -9,6 +9,7 @@
 #include <lvgl/src/draw/sw/lv_draw_sw.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <zlib.h>
 
 static uint8_t image[UI_HEIGHT][UI_WIDTH];
@@ -130,6 +131,30 @@ int main(int argc, char **argv)
     lv_obj_delete(sys);
     render("uncovered", 35);
     lv_obj_t *other = screen_about_create();
+    lv_screen_load(other);
+    render("about", 35);
+    unsigned long original = crc32(0, (const Bytef *)image, sizeof(image));
+    if (!getenv("EPASS_CREDITS_FILE")) setenv("EPASS_CREDITS_FILE", __FILE__, 1);
+    screen_about_key(LV_KEY_ENTER);
+    render("credits", 35);
+    unsigned long first = crc32(0, (const Bytef *)image, sizeof(image));
+    screen_about_key(LV_KEY_RIGHT);
+    render("credits-scroll", 35);
+    if (first == original || first == crc32(0, (const Bytef *)image, sizeof(image))) abort();
+    screen_about_key(LV_KEY_ESC);
+    render("credits-back", 35);
+    lv_obj_t *credits = lv_obj_get_child(other, -1);
+    if (!lv_obj_has_flag(credits, LV_OBJ_FLAG_HIDDEN) ||
+        lv_obj_has_flag(lv_obj_get_child(other, 0), LV_OBJ_FLAG_HIDDEN)) abort();
+    setenv("EPASS_CREDITS_FILE", "/dev/null/missing", 1);
+    screen_about_key(LV_KEY_ENTER);
+    render("credits-missing", 35);
+    lv_obj_t *body = lv_obj_get_child(lv_obj_get_child(credits, -2), 0);
+    if (strcmp(lv_label_get_text(body), "暂时无法读取致谢内容")) abort();
+    screen_about_key(LV_KEY_ENTER);
+    screen_about_key(LV_KEY_ESC);
+    if (destination != SCREEN_MAINMENU) abort();
+    lv_screen_load(menu);
     for (int i = 0; i < 3; ++i) {
         lv_screen_load(other);
         render("away", 35);

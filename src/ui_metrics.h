@@ -11,6 +11,9 @@
 // 整数倍缩放无小数定位糊边。overlay / video plane 的坐标后续也统一走 S()。
 //
 #include "config.h"
+#ifdef EPASS_RADIO
+#include <epass-ime/epass_touch_layout.h>
+#endif
 
 #ifndef UI_SCALE
 #error "UI_SCALE not defined — select a screen target (USE_360_640_SCREEN / USE_720_1280_SCREEN) in config.h"
@@ -28,8 +31,17 @@ enum {
     UI_MENU_WIDTH = 196,
     UI_MENU_ROW_HEIGHT = 48,
     UI_MENU_ROW_STEP = 50,
-    UI_TOUCH_TOP = 112,
-    UI_TOUCH_HEIGHT = 240,
+    UI_MENU_TOP = 112,
+    UI_MENU_HEIGHT = 240,
+#ifdef EPASS_RADIO
+    UI_TOUCH_TOP = EPASS_TOUCH_TOP,
+    UI_TOUCH_HEIGHT = EPASS_TOUCH_HEIGHT,
+    UI_TOUCH_POINT = EPASS_TOUCH_POINT,
+#else
+    UI_TOUCH_TOP = UI_MENU_TOP,
+    UI_TOUCH_HEIGHT = UI_MENU_HEIGHT,
+    UI_TOUCH_POINT = 16,
+#endif
 };
 
 // 安全边距 (基准单位)

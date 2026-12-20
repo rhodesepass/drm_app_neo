@@ -4,6 +4,9 @@
 #include "handoff.h"
 #include "ui_metrics.h"
 #include "ui_screens/row_cache.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static const struct { const char *name, *title, *detail; screen_id_t page; } entries[] = {
     {"干员", "选择展示内容", "浏览与切换设备中的干员。", SCREEN_OPLIST},
@@ -144,7 +147,7 @@ lv_obj_t *screen_mainmenu_create(void)
 {
     lv_obj_t *root = ui_screen_root();
     hf_logo(root, 168, 8, 180);
-    window = container(root, UI_MENU_X, UI_TOUCH_TOP, UI_MENU_WIDTH, 4 * UI_MENU_ROW_STEP + UI_MENU_ROW_HEIGHT);
+    window = container(root, UI_MENU_X, UI_MENU_TOP, UI_MENU_WIDTH, 4 * UI_MENU_ROW_STEP + UI_MENU_ROW_HEIGHT);
     focus_y = 0;
     lv_obj_add_event_cb(window, draw_focus, LV_EVENT_DRAW_POST, NULL);
     track = container(window, 0, 0, UI_MENU_WIDTH, COUNT * UI_MENU_ROW_STEP);
@@ -176,10 +179,51 @@ bool screen_mainmenu_key(uint32_t key)
     return true;
 }
 
+static lv_obj_t *about, *credits, *reader, *body;
+
+static void load_credits(void)
+{
+    const char *path = getenv("EPASS_CREDITS_FILE");
+    FILE *file = fopen(path && *path ? path : "/usr/share/epass/credits.txt", "rb");
+    enum { LIMIT = 16384 };
+    char *text = file ? malloc(LIMIT + 1) : NULL;
+    size_t n = text ? fread(text, 1, LIMIT + 1, file) : 0;
+    bool ok = n && n <= LIMIT && !ferror(file) && !memchr(text, 0, n);
+    if (file) fclose(file);
+    if (ok) {
+        text[n] = 0;
+        ok = strspn(text, " \t\r\n") < n;
+    }
+    lv_label_set_text(body, ok ? text : "暂时无法读取致谢内容");
+    free(text);
+}
+
+bool screen_about_key(uint32_t key)
+{
+    bool reading = !lv_obj_has_flag(credits, LV_OBJ_FLAG_HIDDEN);
+    if (!reading && key == LV_KEY_ESC) {
+        screen_show(SCREEN_MAINMENU);
+    } else if (key == LV_KEY_ENTER || key == LV_KEY_ESC) {
+        lv_obj_set_flag(about, LV_OBJ_FLAG_HIDDEN, !reading);
+        lv_obj_set_flag(credits, LV_OBJ_FLAG_HIDDEN, reading);
+        if (reading) {
+            lv_label_set_text(body, "");
+        } else {
+            load_credits();
+            lv_obj_update_layout(reader);
+            lv_obj_scroll_to_y(reader, 0, LV_ANIM_OFF);
+        }
+    } else if (reading && (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)) {
+        int step = key == LV_KEY_RIGHT ? 48 : -48;
+        lv_obj_scroll_to_y(reader, lv_obj_get_scroll_y(reader) + S(step), LV_ANIM_OFF);
+    }
+    return true;
+}
+
 lv_obj_t *screen_about_create(void)
 {
     lv_obj_t *root = ui_screen_root();
-    lv_obj_t *panel = hf_panel(root, 16, 148, 328, 344, 240);
+    lv_obj_t *panel = about = hf_panel(root, 16, 132, 328, 376, 240);
     hf_logo(panel, 20, 12, 150);
     hf_label(panel, 20, 88, 286, UI_FONT_TITLE, "电子通行证播放程序");
     hf_label(panel, 20, 126, 286, UI_FONT_BODY, "ePass Contributers (c) 2026");
@@ -188,8 +232,21 @@ lv_obj_t *screen_about_create(void)
     lv_obj_t *statement = hf_label(panel, 20, 184, 286, UI_FONT_BODY,
         "本项目是开源的自由硬件项目，按“原样”提供。作者不从本项目获取利润，不提供任何保证，亦不对使用本项目产生的后果承担责任。");
     lv_obj_set_style_text_line_space(statement, S(2), 0);
-    lv_obj_t *back = hf_row(panel, 20, 284, 286, 44);
-    hf_row_selected(back, true);
-    hf_center_label(hf_label(back, 12, 0, 250, UI_FONT_UI, "返回主菜单"), 12, 22);
+    lv_obj_t *entry = hf_row(panel, 20, 284, 286, 44);
+    hf_row_selected(entry, true);
+    hf_center_label(hf_label(entry, 12, 0, 250, UI_FONT_UI, "开源软件致谢"), 12, 22);
+    hf_label(panel, 20, 340, 286, UI_FONT_META, "长按返回主菜单");
+
+    credits = hf_panel(root, 16, 64, 328, 512, 240);
+    lv_obj_add_flag(credits, LV_OBJ_FLAG_HIDDEN);
+    hf_label(credits, 20, 16, 286, UI_FONT_TITLE, "开源软件致谢");
+    reader = lv_obj_create(credits);
+    lv_obj_remove_style_all(reader);
+    lv_obj_set_pos(reader, S(20), S(64));
+    lv_obj_set_size(reader, S(286), S(392));
+    lv_obj_set_scrollbar_mode(reader, LV_SCROLLBAR_MODE_OFF);
+    body = hf_label(reader, 0, 0, 286, UI_FONT_BODY, "");
+    lv_obj_set_style_text_line_space(body, S(5), 0);
+    hf_label(credits, 20, 474, 286, UI_FONT_META, "上下滑动阅读 · 轻触或长按返回");
     return root;
 }

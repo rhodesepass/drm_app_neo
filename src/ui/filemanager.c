@@ -256,7 +256,10 @@ const char *filemanager_name(int index, bool *directory)
 void filemanager_move(int step)
 {
     int next = selected + step;
-    if (next >= 0 && next <= listing.count) selected = next;
+    if (next >= 0 && next <= listing.count && next != selected) {
+        selected = next;
+        message[0] = 0;
+    }
 }
 
 bool filemanager_back(void)
@@ -292,9 +295,12 @@ bool filemanager_open(void)
     app_entry_t *app = NULL;
     if (access(path, R_OK) != 0)
         snprintf(message, sizeof(message), "文件无法读取");
-    else if (!ext || !applications || apps_extmap_get(&applications->extmap, ext, &app) || !app)
-        snprintf(message, sizeof(message), "没有关联的查看器");
-    else if (apps_try_launch_by_file(applications, current, entry.name))
+    else if (!ext || !applications || apps_extmap_get(&applications->extmap, ext, &app) || !app) {
+        if (ext && ext != entry.name && ext[1] && strlen(ext) < sizeof(applications->extmap.extmap[0].ext))
+            snprintf(message, sizeof(message), "没有关联“%s”文件的查看器", ext);
+        else
+            snprintf(message, sizeof(message), "没有关联的查看器");
+    } else if (apps_try_launch_by_file(applications, current, entry.name))
         snprintf(message, sizeof(message), "查看器启动失败");
     else {
         message[0] = 0;
