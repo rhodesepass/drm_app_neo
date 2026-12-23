@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include "apps/apps_types.h"
 
 // warning本来就是线程安全封装，这里不需要重复造轮子。
 typedef enum {
@@ -9,8 +10,6 @@ typedef enum {
     // UIX 会话：弹出交互屏（参数从 uix_session 读）/ 撤回交互屏
     UI_IPC_HELPER_REQ_TYPE_UIX_SHOW = 3,
     UI_IPC_HELPER_REQ_TYPE_UIX_DISMISS = 4,
-    // 重新从磁盘扫描应用列表并重建应用列表屏。
-    UI_IPC_HELPER_REQ_TYPE_RELOAD_APPS = 5,
     UI_IPC_HELPER_REQ_TYPE_REBUILD_OPLIST = 6,
 } ui_ipc_helper_req_type_t;
 
@@ -22,6 +21,6 @@ typedef struct {
     bool on_heap;
 } ui_ipc_helper_req_t;
 
-void ui_ipc_helper_init();
+void ui_ipc_helper_init(apps_t *apps);
 void ui_ipc_helper_destroy();
 void ui_ipc_helper_request(ui_ipc_helper_req_t *req);

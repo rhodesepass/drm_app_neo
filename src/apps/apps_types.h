@@ -74,5 +74,9 @@ typedef struct {
 
     pthread_t ipc_thread;
     atomic_int ipc_running;
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && !defined(_WIN32)
+    atomic_bool catalog_requested;
+#endif
+    atomic_bool reload_pending;
     prts_t* prts;
 } apps_t;

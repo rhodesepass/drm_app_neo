@@ -14,6 +14,10 @@
 #endif
 
 #include "config.h"
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && !defined(_WIN32)
+#include <spawn.h>
+extern char **environ;
+#endif
 #include "driver/drm_warpper.h"
 #include "utils/log.h"
 #include "utils/compat.h"
@@ -257,6 +261,10 @@ int main(int argc, char *argv[]){
 
 
     // ============ 主循环 ===============
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && !defined(_WIN32)
+    // 扫描和回收由同一线程管理，避免与下面的 waitpid(-1) 抢收子进程。
+    pid_t catalog_pid = 0;
+#endif
     while(g_running){
         if (bmc_boot_ready_poll(atomic_load(&g_lvgl_drm_warp.frame_ready) &&
                                 atomic_load(&g_lvgl_drm_warp.running)) > 0)
@@ -266,22 +274,44 @@ int main(int argc, char *argv[]){
         pid_t pid;
         // 处理子进程（后台app）退出
         while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+            if (pid == catalog_pid) {
+                catalog_pid = 0;
+                if (!WIFEXITED(status) || WEXITSTATUS(status))
+                    log_warn("cannot refresh package catalog");
+                // 持锁的安装器可能已发布新清单，即使 try-refresh 跳过也要重读。
+                atomic_store(&g_apps.reload_pending, true);
+            }
+#endif
             if (WIFEXITED(status)) {
                 log_info("child process %d exited with status %d", pid, WEXITSTATUS(status));
             }
         }
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+        if (!catalog_pid && !atomic_load(&g_prts.reload_suppressed) &&
+            atomic_exchange(&g_apps.catalog_requested, false)) {
+            char *args[] = { "/rom/usr/bin/epass-packages", "try-refresh", NULL };
+            int err = posix_spawn(&catalog_pid, args[0], NULL, NULL, args, environ);
+            if (err) {
+                catalog_pid = 0;
+                log_warn("cannot start package catalog refresh: %s", strerror(err));
+                atomic_store(&g_apps.reload_pending, true);
+            }
+        }
+#endif
 #endif
         usleep(1 * 1000 * 1000);
     }
 
     /* cleanup */
     log_info("==> Shutting down EPass DRM APP!");
+    apps_stop_ipc(&g_apps);
     prts_stop(&g_prts);
     // overlay 的清理依赖定时器投递 worker，必须在销毁 timer 前完成。
     overlay_abort(&g_overlay);
     prts_timer_destroy(&g_prts_timer);
-    apps_destroy(&g_apps);
     lvgl_drm_warp_destroy(&g_lvgl_drm_warp);
+    apps_destroy(&g_apps);
     overlay_destroy(&g_overlay);
     mediaplayer_stop(&g_mediaplayer);
     mediaplayer_destroy(&g_mediaplayer);

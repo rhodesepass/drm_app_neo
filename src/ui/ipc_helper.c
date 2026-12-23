@@ -60,7 +60,13 @@ static void uix_show(void){
 }
 
 static void ui_ipc_helper_timer_cb(lv_timer_t *timer){
-    (void)timer;
+    apps_t *apps = lv_timer_get_user_data(timer);
+    // 重扫没有附加参数。合并通知，只有 LVGL 线程可以重建正在显示的列表。
+    if (!atomic_load(&apps->prts->reload_suppressed) &&
+        atomic_exchange(&apps->reload_pending, false)) {
+        ui_backend_reload_applist();
+        screens_rebuild(SCREEN_APPLIST);
+    }
     ui_ipc_helper_req_t *req;
     if(spsc_bq_try_pop(&g_ui_ipc_queue, (void **)&req) == 0){
         switch(req->type){
@@ -77,12 +83,6 @@ static void ui_ipc_helper_timer_cb(lv_timer_t *timer){
                 // fall through
             case UI_IPC_HELPER_REQ_TYPE_REBUILD_OPLIST:
                 screens_rebuild(SCREEN_OPLIST);
-                break;
-            case UI_IPC_HELPER_REQ_TYPE_RELOAD_APPS:
-                // 在 LVGL 线程内重扫应用列表(该列表由本线程读取,避免与 IPC 线程竞争),
-                // 再丢弃缓存的应用列表屏,下次进入按新数据重建。
-                ui_backend_reload_applist();
-                screens_rebuild(SCREEN_APPLIST);
                 break;
             case UI_IPC_HELPER_REQ_TYPE_UIX_SHOW:
                 uix_show();
@@ -101,9 +101,9 @@ static void ui_ipc_helper_timer_cb(lv_timer_t *timer){
     }
 }
 
-void ui_ipc_helper_init(){
+void ui_ipc_helper_init(apps_t *apps){
     spsc_bq_init(&g_ui_ipc_queue, 10);
-    g_ui_ipc_timer = lv_timer_create(ui_ipc_helper_timer_cb, UI_IPC_HELPER_TIMER_TICK_PERIOD / 1000, NULL);
+    g_ui_ipc_timer = lv_timer_create(ui_ipc_helper_timer_cb, UI_IPC_HELPER_TIMER_TICK_PERIOD / 1000, apps);
 }
 
 void ui_ipc_helper_destroy(){
