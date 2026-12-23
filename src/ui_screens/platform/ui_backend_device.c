@@ -58,12 +58,12 @@ static apps_t *s_apps;
 
 // ================= 扩列图 (原 actions_displayimg.c) =================
 typedef struct {
-    char img_path[DISPLAYIMG_MAX_PATH_LENGTH];
+    char *img_path;
     bool is_gif;
 } dispimg_file_t;
 
 static struct {
-    dispimg_file_t files[DISPLAYIMG_MAX_COUNT];
+    dispimg_file_t *files;
     int  count;
     int  index;
     char forced[DISPLAYIMG_MAX_PATH_LENGTH]; // IPC 强制显图 (优先于列表)
@@ -88,30 +88,67 @@ static int dispimg_type(const char *name) // 0=jpg 1=png 2=bmp 3=gif -1=非法
     return -1;
 }
 
+static void dispimg_free(dispimg_file_t *files, int count)
+{
+    for (int i = 0; i < count; i++) free(files[i].img_path);
+    free(files);
+}
+
 static void dispimg_scan(void)
 {
-    s_di.revision++;
-    s_di.count = 0;
-    s_di.index = 0;
-    s_di.forced_active = false;
     DIR *dir = opendir(DISPLAYIMG_PATH);
     if (!dir) {
         log_error("dispimg: open dir %s failed", DISPLAYIMG_PATH);
         return;
     }
-    struct dirent *e;
-    while ((e = readdir(dir)) != NULL && s_di.count < DISPLAYIMG_MAX_COUNT) {
+    // 扫描期间保留正在显示的列表，读目录或分配内存失败时仍可继续翻页。
+    dispimg_file_t *files = NULL;
+    int count = 0, capacity = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) {
+            if (errno) goto failed;
+            break;
+        }
         int t = dispimg_type(e->d_name);
         if (t < 0) continue;
-        char abs[PATH_MAX];
-        join_path(abs, sizeof(abs), DISPLAYIMG_PATH, e->d_name);
-        if (!path_is_file(abs)) continue;
-        set_lvgl_path(s_di.files[s_di.count].img_path, DISPLAYIMG_MAX_PATH_LENGTH, abs);
-        s_di.files[s_di.count].is_gif = (t == 3);
-        s_di.count++;
+        char abs[PATH_MAX], path[PATH_MAX + 3];
+        if (join_path(abs, sizeof(abs), DISPLAYIMG_PATH, e->d_name) != 0) goto failed;
+        errno = 0;
+        if (!path_is_file(abs)) {
+            // 已删除的条目和坏链接可以跳过，其他 stat 错误不能当成扫描完成。
+            if (errno && errno != ENOENT && errno != ENOTDIR && errno != ELOOP) goto failed;
+            continue;
+        }
+        if (count == capacity) {
+            if (capacity > INT_MAX / 2) goto failed;
+            capacity = capacity ? capacity * 2 : 32;
+            if ((size_t)capacity > SIZE_MAX / sizeof(*files)) goto failed;
+            dispimg_file_t *next = realloc(files, (size_t)capacity * sizeof(*files));
+            if (!next) goto failed;
+            files = next;
+        }
+        set_lvgl_path(path, sizeof(path), abs);
+        files[count].img_path = strdup(path);
+        if (!files[count].img_path) goto failed;
+        files[count++].is_gif = (t == 3);
     }
+    if (closedir(dir) != 0) goto discard;
+    dispimg_free(s_di.files, s_di.count);
+    s_di.files = files;
+    s_di.count = count;
+    s_di.index = 0;
+    s_di.forced_active = false;
+    s_di.revision++;
+    log_info("dispimg: found %d valid files", count);
+    return;
+
+failed:
     closedir(dir);
-    log_info("dispimg: found %d valid files", s_di.count);
+discard:
+    dispimg_free(files, count);
+    log_error("dispimg: incomplete scan, keeping previous list");
 }
 
 const char *ui_backend_dispimg_size(void)
