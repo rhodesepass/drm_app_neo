@@ -106,6 +106,8 @@ typedef struct {
   drmVBlank blank;
   pthread_t display_thread;
   atomic_int thread_running;
+  atomic_bool ui_drawn;
+  atomic_bool frame_presented;
 } drm_warpper_t;
 
 

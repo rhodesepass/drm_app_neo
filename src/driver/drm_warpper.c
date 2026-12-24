@@ -208,6 +208,7 @@ static void* drm_warpper_display_thread(void *arg){
         drm_warpper_fence_t *fences[4] = { 0 };
         int pose_error[4] = {0};
         int commit_ret = 0;
+        bool video_frame = false, visible_ui = false;
 
         for(int i = 0; i < 4; i++){
             layer_t* layer = &drm_warpper->layer[i];
@@ -255,8 +256,10 @@ static void* drm_warpper_display_thread(void *arg){
             // 多个待翻帧只上最后一帧(60fps 素材 vs 40Hz 屏，跳帧在此发生)
             if(drained[i].n > 0){
                 if(!req) req = drmModeAtomicAlloc();
-                drmModeAtomicAddProperty(req, drm_warpper->plane_ids[i], p->fb_id,
-                                         drained[i].items[drained[i].n - 1]->fb_id);
+                uint32_t fb = drained[i].items[drained[i].n - 1]->fb_id;
+                int added = drmModeAtomicAddProperty(req, drm_warpper->plane_ids[i], p->fb_id, fb);
+                if (i == DRM_WARPPER_LAYER_VIDEO && fb && added >= 0)
+                    video_frame = true;
                 // 惰性挂载：plane 处于 disabled 时随首帧一并启用
                 if(layer->needs_full_mount){
                     uint32_t pl = drm_warpper->plane_ids[i];
@@ -278,6 +281,10 @@ static void* drm_warpper_display_thread(void *arg){
             }
             if (move || fade) {
                 pose_error[i] = add_layer_pose(&req, drm_warpper->plane_ids[i], p, &pose, move, fade);
+                if (i == DRM_WARPPER_LAYER_OVERLAY && !pose_error[i] && move && fade &&
+                    pose.alpha && pose.x < layer->width && pose.x > -layer->width &&
+                    pose.y < layer->height && pose.y > -layer->height)
+                    visible_ui = atomic_load(&drm_warpper->ui_drawn);
                 if (pose_error[i])
                     log_error("Could not queue plane %u pose: %d", drm_warpper->plane_ids[i], pose_error[i]);
             }
@@ -295,6 +302,10 @@ static void* drm_warpper_display_thread(void *arg){
             pthread_mutex_lock(&drm_warpper->commit_mutex);
             ret = drmModeAtomicCommit(drm_warpper->fd, req, 0, NULL);
             commit_ret = ret;
+            /* The idle spinner plays video with LVGL off-screen. A rendered
+             * overlay becoming visible is the other valid first frame. */
+            if (!ret && (video_frame || visible_ui))
+                atomic_store(&drm_warpper->frame_presented, true);
             pthread_mutex_unlock(&drm_warpper->commit_mutex);
             cdt = dw_now_us() - c0;
             if(cdt > 60000)

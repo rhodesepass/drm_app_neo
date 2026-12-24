@@ -50,6 +50,8 @@ static void lvgl_drm_warp_flush_cb(lv_display_t * disp, const lv_area_t * area, 
             for (int y = area->y1; y <= area->y2; ++y, px_map += stride, dst += fb->pitch)
                 ui_palette_row(dst, (const uint32_t *)px_map, lv_area_get_width(area));
         }
+        if (lv_display_flush_is_last(disp))
+            atomic_store(&lvgl_drm_warp->drm_warpper->ui_drawn, true);
     }
 
     if (lv_display_flush_is_last(disp))

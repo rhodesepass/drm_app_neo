@@ -266,7 +266,9 @@ int main(int argc, char *argv[]){
     pid_t catalog_pid = 0;
 #endif
     while(g_running){
-        if (bmc_boot_ready_poll(atomic_load(&g_lvgl_drm_warp.frame_ready) &&
+        if (bmc_boot_ready_poll(atomic_load(&g_drm_warpper.frame_presented) &&
+                                atomic_load(&g_drm_warpper.thread_running) &&
+                                atomic_load(&g_lvgl_drm_warp.frame_ready) &&
                                 atomic_load(&g_lvgl_drm_warp.running)) > 0)
             log_info("BMC acknowledged complete application startup");
 #ifndef _WIN32
