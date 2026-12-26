@@ -31,18 +31,34 @@ typedef struct {
     int lh_pct;
 } font_face_desc_t;
 
+#ifndef FONT_BODY_PATH
+#define FONT_BODY_PATH "SourceHanSansSC-Regular.otf"
+#endif
+#ifndef FONT_TITLE_PATH
+#define FONT_TITLE_PATH "SourceHanSerifSC-Heavy.otf"
+#endif
+#ifndef FONT_DISPLAY_PATH
+#define FONT_DISPLAY_PATH "BebasNeue.otf"
+#endif
+#ifndef FONT_ICON_PATH
+#define FONT_ICON_PATH "Font-Awesome-7-Free-Solid-900.otf"
+#endif
+
 static const font_face_desc_t s_faces[FONT_ROLE_COUNT] = {
-    [FONT_BODY]    = { "SourceHanSansSC-Regular.otf",       LV_FREETYPE_FONT_STYLE_NORMAL, 110 },
-    [FONT_TITLE]   = { "SourceHanSerifSC-Heavy.otf",        LV_FREETYPE_FONT_STYLE_NORMAL, 115 },
-    [FONT_DISPLAY] = { "BebasNeue.otf",                     LV_FREETYPE_FONT_STYLE_NORMAL, 115 },
-    [FONT_ICON]    = { "Font-Awesome-7-Free-Solid-900.otf", LV_FREETYPE_FONT_STYLE_NORMAL, 0   },
+    [FONT_BODY]    = { FONT_BODY_PATH,    LV_FREETYPE_FONT_STYLE_NORMAL, 110 },
+    [FONT_TITLE]   = { FONT_TITLE_PATH,   LV_FREETYPE_FONT_STYLE_NORMAL, 115 },
+    [FONT_DISPLAY] = { FONT_DISPLAY_PATH, LV_FREETYPE_FONT_STYLE_NORMAL, 115 },
+    [FONT_ICON]    = { FONT_ICON_PATH,    LV_FREETYPE_FONT_STYLE_NORMAL, 0   },
 };
 
 // 解析角色字体的文件路径（见文件头注释的两种后端）
 static void resolve_font_path(const font_face_desc_t *face, char *out, size_t out_sz)
 {
 #ifdef FONT_REGISTRY_DIR
-    snprintf(out, out_sz, "%s/%s", FONT_REGISTRY_DIR, face->filename);
+    if (face->filename[0] == '/')
+        snprintf(out, out_sz, "%s", face->filename);
+    else
+        snprintf(out, out_sz, "%s/%s", FONT_REGISTRY_DIR, face->filename);
 #else
     snprintf(out, out_sz, "%s/%s/%s", respath_dir(), RES_FONTS_SUBDIR, face->filename);
 #endif
