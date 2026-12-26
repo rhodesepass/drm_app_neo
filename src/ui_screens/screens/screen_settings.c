@@ -83,7 +83,7 @@ static const char *const notes[] = {
 #ifdef EPASS_RADIO
     "关闭 Wi-Fi、蓝牙和擦身通信，关机后也不广播。", "试连并保存 Wi-Fi，或临时创建热点。",
 #endif
-    "选择 USB 模式，连接电脑时自动启用。",
+    "选择连接电脑时使用的 USB 模式。",
     "查看、删除、导入或导出本机通行密钥。",
     "清除数据盘中的全部内容。", "清空设置和应用，回到出厂状态。", "立即重启设备。"
 };
@@ -168,6 +168,8 @@ static const char *value_text(int item, int value, char *out, size_t size)
 #endif
 #ifdef EPASS_RADIO
     case FLIGHT: return value == -3 ? "失败" : value == -2 ? "切换中" : value < 0 ? "未知" : value ? "开" : "关";
+    case USB_MENU: return value ? "蓝牙适配器" : "›";
+    case BLUETOOTH: return ui.values[USB_MENU] ? "已暂停" : "›";
 #endif
     case BACK: return "‹";
     default: return "›";
@@ -186,6 +188,7 @@ static void render_list(void)
     for (int item = BRIGHTNESS; item <= THEME; ++item) ui.values[item] = current(item);
 #ifdef EPASS_RADIO
     ui.values[FLIGHT] = radio_flight();
+    ui.values[USB_MENU] = radio_usb_ble();
 #endif
     int focus = selected_item();
     int rows = ui.in_group ? group_size(ui.root_row) : VISIBLE;
@@ -250,6 +253,10 @@ static void render_list(void)
     if (focus == WIFI && ui.values[FLIGHT] != 0)
         note = ui.values[FLIGHT] == 1 ? "请先关闭飞行模式。" : "正在确认无线状态，请稍后重试。";
     if (focus == FLIGHT && ui.values[FLIGHT] == -3) note = "切换失败，轻触重试。";
+    if (focus == FLIGHT && ui.values[USB_MENU])
+        note = "请先切换 USB 模式或拔线，再开启飞行模式。";
+    if (ui.values[USB_MENU] && (focus == USB_MENU || focus == BLUETOOTH))
+        note = "电脑正使用本机蓝牙。切换 USB 模式或拔线后恢复手机管理和擦身通信。";
 #endif
     if (focus == USB_MENU) {
         if (ui.usb_menu == UI_USB_MENU_PENDING) note = "正在打开 USB 模式选单…";
@@ -413,7 +420,9 @@ bool screen_settings_key(uint32_t key)
             case HIDE_OVERLAY: ui_backend_no_overlay_set(!current(HIDE_OVERLAY)); break;
 #if !EPASS_PLATFORM_F1C
 #ifdef EPASS_RADIO
-            case FLIGHT: radio_toggle(); break;
+            case FLIGHT:
+                if (!radio_usb_ble()) radio_toggle();
+                break;
             case WIFI:
                 if (radio_flight() == 0) screen_show(SCREEN_WIFI);
                 return true;
@@ -509,6 +518,7 @@ void screen_settings_tick(void)
 #endif
 #ifdef EPASS_RADIO
     if (ui.values[FLIGHT] != radio_flight()) changed = true;
+    if (ui.values[USB_MENU] != radio_usb_ble()) changed = true;
 #endif
     for (int item = BRIGHTNESS; item <= THEME; ++item)
         if (current(item) != ui.values[item]) changed = true;

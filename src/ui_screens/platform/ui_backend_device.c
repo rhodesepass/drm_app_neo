@@ -35,8 +35,8 @@
 #include <errno.h>
 #include <unistd.h>
 #ifndef EPASS_PC_TARGET
+#include "system/usb_control.h"
 #include <sys/socket.h>
-#include <sys/un.h>
 #endif
 #ifndef _WIN32
 #include <sys/statvfs.h>
@@ -282,15 +282,11 @@ ui_usb_menu_t ui_backend_usb_menu_open(void)
 #ifdef EPASS_PC_TARGET
     usb_menu_state = UI_USB_MENU_FAILED;
 #else
-    struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "/tmp/usb_aio_ctl.sock" };
-    usb_menu_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (usb_menu_fd >= 0 && connect(usb_menu_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
-        send(usb_menu_fd, "menu", 4, MSG_NOSIGNAL) == 4) {
+    usb_menu_fd = usb_control_request("menu");
+    if (usb_menu_fd >= 0) {
         usb_menu_started = lv_tick_get();
         usb_menu_state = UI_USB_MENU_PENDING;
     } else {
-        if (usb_menu_fd >= 0) close(usb_menu_fd);
-        usb_menu_fd = -1;
         usb_menu_state = UI_USB_MENU_FAILED;
     }
 #endif

@@ -335,6 +335,7 @@ set(EPASS_SOURCES
 set(POSIX_ONLY_SOURCES
   src/apps/ipc_server.c
   src/apps/ipc_handler.c
+  src/system/usb_control.c
   src/utils/timer_backend_posix.c
 )
 
@@ -595,6 +596,11 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_definitions(test_battery_level PRIVATE EPASS_PLATFORM_F1C=0 USE_720_1280_SCREEN)
     target_compile_options(test_battery_level PRIVATE -UNDEBUG)
     add_test(NAME battery_level COMMAND test_battery_level)
+    add_executable(test_usb_control tests/test_usb_control.c src/system/usb_control.c)
+    target_include_directories(test_usb_control PRIVATE src)
+    target_compile_definitions(test_usb_control PRIVATE USB_CONTROL_PATH="./usb-test.sock")
+    target_compile_options(test_usb_control PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME usb_control COMMAND test_usb_control)
     add_executable(test_streetpass tests/test_streetpass.c src/system/streetpass.c src/system/badge_library.c
       src/ui_screens/screens/card_input.c src/ui_screens/screens/badge_editor.c src/utils/cJSON.c)
     target_include_directories(test_streetpass PRIVATE src)
@@ -603,6 +609,18 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(test_streetpass PRIVATE ZLIB::ZLIB m)
     add_test(NAME streetpass COMMAND test_streetpass)
     if(TARGET_PC)
+      add_executable(test_usbselect tests/test_usbselect.c src/ui/uix_session.c
+        src/ui_screens/screens/screen_usbselect.c src/ui_screens/screens/screen_common.c
+        src/ui_screens/styles.c src/ui_screens/handoff.c src/ui/ui_theme.c
+        src/ui/font_registry.c src/utils/respath.c src/utils/log.c)
+      target_include_directories(test_usbselect PRIVATE src src/ui_screens src/ui_screens/screens
+        ${FREETYPE_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIRS})
+      target_compile_definitions(test_usbselect PRIVATE EPASS_PC_TARGET APP_RELEASE
+        USE_720_1280_SCREEN EPASS_PLATFORM_F1C=0 _DEFAULT_SOURCE)
+      target_compile_options(test_usbselect PRIVATE -UNDEBUG)
+      target_link_libraries(test_usbselect PRIVATE lvgl ${PNG_LIBRARIES} ${FREETYPE_LIBRARIES} ZLIB::ZLIB m pthread)
+      add_dependencies(test_usbselect app_pc_720)
+      add_test(NAME usbselect COMMAND test_usbselect)
       add_executable(test_streetpass_notice tests/test_streetpass_notice.c
         src/system/streetpass.c src/system/badge_library.c src/ui_screens/screens/screen_streetpass.c
         src/ui_screens/screens/card_input.c src/ui_screens/screens/badge_editor.c

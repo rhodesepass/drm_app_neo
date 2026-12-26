@@ -128,8 +128,11 @@ IPC 23 的字段按响应中的字节下标编号。0 为亮度（1～9），1 �
 | `UIX_TIMEOUT` | `timeout_ms` 到期无人操作 |
 | `UIX_NOT_FOUND` | `session_id` 不匹配（会话已被顶掉或不存在） |
 
-`func_mask` 位定义（`uix_usb_choice_t`）：bit0 = MTP，bit1 = EPASS，bit2 = FIDO，bit3 = 仅充电。
-bit8～11 按同一顺序标记当前模式（最多一位）；bit16 表示从设置主动打开选单。
+`func_mask` 的低 5 位按 `uix_usb_choice_t` 的编号表示可用模式。bit0 为 MTP，bit1 为管理 APP，bit2 为 FIDO，bit3 为仅充电，bit4 为蓝牙适配器（`ble`）。bit8～12 按同一顺序标记当前模式，最多一位。低位图为空时沿用旧协议的前四项。
+
+bit16 表示从设置主动打开选单，bit17 表示已连接电脑，bit18 表示蓝牙接管失败，重新显示选单时提示重试。蓝牙适配器要求 bit4 和 bit17 同时有效。确认后返回 `choice=4`，USB 服务仅在本次连接接管蓝牙。USB 副屏由主界面单独启动，成功时返回 `UIX_CANCELLED`。本次扩展保持请求和回复长度不变。
+
+D1s 主界面的无线状态采样线程通过 `/tmp/usb_aio_ctl.sock`（`SOCK_SEQPACKET`）查询 `status`。回复中的 `func=ble` 表示 USB 服务当前处于蓝牙模式，`preferred` 只表示首选模式。打开 USB 选单仍使用同一套接字的 `menu` 命令。
 
 ## 两个跨线程机制
 

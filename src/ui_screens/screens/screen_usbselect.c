@@ -6,6 +6,7 @@
 #include "styles.h"
 #include "ui_metrics.h"
 #include "icons.h"
+#include "ui/radio.h"
 #include "ui/uix_session.h"
 #include "ui/ui_theme.h"
 #include "dialog_controls.h"
@@ -15,7 +16,8 @@
 
 #define EPASS_WEB_URL "https://epnext.iccmc.cc/app"
 
-enum { USB_DISPLAY = 4 };
+// 副屏由主界面直接启动，不能占用 USB 服务分配的 choice。
+enum { USB_DISPLAY = UIX_USB_CHOICE_COUNT };
 static const struct {
     uint32_t choice;
     const char *text;
@@ -23,6 +25,7 @@ static const struct {
     {UIX_USB_CHOICE_EPASS, "管理 APP"},
     {UIX_USB_CHOICE_FIDO, "FIDO 密钥"},
     {UIX_USB_CHOICE_MTP, "文件 / MTP"},
+    {UIX_USB_CHOICE_BLE, "蓝牙适配器"},
     {USB_DISPLAY, "USB 副屏"},
     {UIX_USB_CHOICE_CHARGE_ONLY, "仅充电"},
 };
@@ -74,6 +77,13 @@ static void show_brief(uint32_t choice)
         title = "文件 / MTP";
         body = "插入后，电脑会把数据盘当成移动磁盘，可以直接拷入、拷出文件。";
         break;
+    case UIX_USB_CHOICE_BLE:
+        title = "蓝牙适配器";
+        body = current_mode_bit() & (1u << choice)
+             ? "电脑正使用本机的低功耗蓝牙。\n手机蓝牙管理和擦身通信已暂停。选择其他 USB 模式或拔线后恢复。"
+             : "让 Linux 电脑使用本机的低功耗蓝牙，仅本次有效。请先关闭飞行模式，断开手机蓝牙连接，等待蓝牙空闲。\n"
+               "接管后手机蓝牙管理和擦身通信暂停。切换 USB 模式或拔线后恢复。";
+        break;
     case USB_DISPLAY:
         title = "USB 副屏";
         body = "把本机用作电脑的副屏。选择后，在电脑上打开 EPASS_DISPLAY 光盘并启动 epass-cast。";
@@ -93,19 +103,23 @@ static void apply_options(void)
 {
     if (!self.summary) return;
     uint32_t mask = self.func_mask & UIX_USB_MODE_MASK;
-    if (!mask) mask = UIX_USB_MODE_MASK;
+    // 旧服务的空位图只代表原来的四项。蓝牙必须由已连接的服务显式提供。
+    if (!(self.func_mask & UIX_USB_SELECT_CONNECTED)) mask &= ~(1u << UIX_USB_CHOICE_BLE);
+    if (!mask) mask = (1u << UIX_USB_CHOICE_BLE) - 1u;
     if ((self.func_mask & UIX_USB_SELECT_CONNECTED) && apps_usb_display_available())
         mask |= 1u << USB_DISPLAY;
     uint32_t selected = current_mode_bit();
-    bool manual = (self.func_mask & UIX_USB_SELECT_MANUAL) != 0;
-    int summary_height = manual ? 49 : 76;
+    bool failed = (self.func_mask & UIX_USB_SELECT_BLE_FAILED) != 0;
+    bool compact = (self.func_mask & UIX_USB_SELECT_MANUAL) && !failed;
+    int summary_height = compact ? 49 : 76;
     int count = 0;
     for (int i = 0; i < OPTION_COUNT; ++i)
         if (mask & (1u << options[i].choice)) ++count;
-    int first = dialog_choices_top(count);
+    // 六项同屏时仍要给插线提示留出顶部空间。
+    int first = LV_MAX(dialog_choices_top(count), summary_height + 12 + UI_BATTERY_PADDING + UI_BATTERY_SIZE);
     lv_obj_set_height(self.summary, S(summary_height));
     lv_obj_set_y(self.summary, S(first - 12 - summary_height));
-    lv_obj_set_flag(self.hint, LV_OBJ_FLAG_HIDDEN, manual);
+    lv_obj_set_flag(self.hint, LV_OBJ_FLAG_HIDDEN, compact);
     int visible = 0;
     for (int i = 0; i < OPTION_COUNT; ++i) {
         uint32_t bit = 1u << options[i].choice;
@@ -117,7 +131,10 @@ static void apply_options(void)
             ++visible;
         }
     }
-    if (manual) {
+    if (failed) {
+        lv_label_set_text(self.title, "蓝牙接管失败");
+        lv_label_set_text(self.hint, "请在蓝牙空闲后重试");
+    } else if (compact) {
         lv_label_set_text(self.title, "USB 模式");
     } else if (selected & mask) {
         lv_label_set_text(self.title, "切换 USB 模式？");
@@ -168,6 +185,12 @@ static void finish(uix_state_t state, uint32_t choice)
 static void on_pick(lv_event_t *e)
 {
     uint32_t choice = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+#ifdef EPASS_RADIO
+    if (choice == UIX_USB_CHOICE_BLE && radio_flight() == 1) {
+        lv_label_set_text(self.brief_body, "请先在「设置 → 连接与设备」中关闭飞行模式。");
+        return;
+    }
+#endif
     if (choice == USB_DISPLAY) {
         if (apps_launch_usb_display() == 0)
             uix_session_finish(self.session_id, UIX_CANCELLED, 0);

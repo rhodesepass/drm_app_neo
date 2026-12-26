@@ -12,6 +12,7 @@
 #include "system/badge_library.h"
 #include "system/streetpass.h"
 #include "ui/font_registry.h"
+#include "ui/radio.h"
 #include "ui_metrics.h"
 #include "ui_screens/handoff.h"
 
@@ -82,6 +83,7 @@ static struct {
     streetpass_status_t status;
     streetpass_card_t own_card;
     bool have_status, have_own_card;
+    bool usb_ble;
     streetpass_card_t draft;
     int edit_focus;
 #ifndef EPASS_RADIO
@@ -627,7 +629,10 @@ static void render(void)
     set_text(ui.hint, "轻触选择，长按返回");
     paint_mini_badge(ui.have_own_card ? &ui.own_card : NULL);
     char sub[96];
-    if (!ui.have_status || (ui.status.configured && !ui.have_own_card)) {
+    ui.usb_ble = radio_usb_ble();
+    if (ui.usb_ble) {
+        snprintf(sub, sizeof(sub), "电脑正使用蓝牙 · 擦身通信暂停");
+    } else if (!ui.have_status || (ui.status.configured && !ui.have_own_card)) {
         snprintf(sub, sizeof(sub), "名片读取失败，请重新进入");
     } else if (!ui.status.configured) {
         snprintf(sub, sizeof(sub), "选择「创建名片」制作擦身名片");
@@ -1138,6 +1143,10 @@ bool screen_streetpass_key(uint32_t key)
 void screen_streetpass_tick(void)
 {
     if (ui.view != SP_VIEW_MAIN && ui.view != SP_VIEW_INBOX) return;
+    if (ui.view == SP_VIEW_MAIN && ui.usb_ble != radio_usb_ble()) {
+        refresh_all(false);
+        render();
+    }
     if (lv_tick_elaps(ui.last_poll_ms) < SP_POLL_MS) return;
     ui.last_poll_ms = lv_tick_get();
 
