@@ -191,21 +191,11 @@ inline static int handle_apps_reload_list(apps_t *apps, ipc_req_t *req, ipc_resp
         return calculate_ipc_resp_size_by_req(req->type);
     }
 #if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && !defined(_WIN32)
-    /* A package commit may itself be waiting for this IPC acknowledgement. */
-    if (system("/rom/usr/bin/epass-packages try-refresh") != 0)
-        log_warn("cannot refresh package catalog");
+    // 安装器可能持锁等待本次应答。不要在 IPC 线程等待扫描或 LVGL 队列。
+    atomic_store(&apps->catalog_requested, true);
+#else
+    atomic_store(&apps->reload_pending, true);
 #endif
-    // 应用列表由 LVGL 线程读取,重扫也必须在该线程做。投递一个 helper 请求过去,
-    // 由 ui_ipc_helper_timer_cb 在 LVGL 线程内 apps_reload + 重建应用列表屏。
-    ui_ipc_helper_req_t* helper_req = (ui_ipc_helper_req_t*)malloc(sizeof(ui_ipc_helper_req_t));
-    if(helper_req == NULL){
-        log_error("handle_apps_reload_list: malloc failed");
-        resp->type = IPC_RESP_ERROR_NOMEM;
-        return sizeof(ipc_resp_type_t);
-    }
-    helper_req->type = UI_IPC_HELPER_REQ_TYPE_RELOAD_APPS;
-    helper_req->on_heap = true;
-    ui_ipc_helper_request(helper_req);
 
     resp->type = IPC_RESP_OK;
     return calculate_ipc_resp_size_by_req(req->type);

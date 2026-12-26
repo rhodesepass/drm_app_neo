@@ -50,6 +50,8 @@ static void lvgl_drm_warp_flush_cb(lv_display_t * disp, const lv_area_t * area, 
             for (int y = area->y1; y <= area->y2; ++y, px_map += stride, dst += fb->pitch)
                 ui_palette_row(dst, (const uint32_t *)px_map, lv_area_get_width(area));
         }
+        if (lv_display_flush_is_last(disp))
+            atomic_store(&lvgl_drm_warp->drm_warpper->ui_drawn, true);
     }
 
     if (lv_display_flush_is_last(disp))
@@ -127,7 +129,7 @@ int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper
     // 跨线程服务桥 (告警/确认队列 + timer) 与电量/IPC 组件
     ui_services_init();
     if (ui_battery_init() != 0) return -1;
-    ui_ipc_helper_init();
+    ui_ipc_helper_init(apps);
     ui_preview_start();   // 命令行 `preview` 时轮播弹窗预览,否则 no-op
     char autostart_notice[256];
     apps_autostart_boot(apps, autostart_notice, sizeof(autostart_notice));

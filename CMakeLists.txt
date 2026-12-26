@@ -603,6 +603,16 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(test_streetpass PRIVATE ZLIB::ZLIB m)
     add_test(NAME streetpass COMMAND test_streetpass)
     if(TARGET_PC)
+      add_executable(test_displayimg tests/test_displayimg.c
+        src/ui_screens/platform/ui_backend_device.c src/ui_screens/platform/ui_services_device.c
+        src/utils/misc.c src/utils/log.c)
+      target_include_directories(test_displayimg PRIVATE "$<TARGET_PROPERTY:app_pc_720,INCLUDE_DIRECTORIES>")
+      target_compile_definitions(test_displayimg PRIVATE "$<TARGET_PROPERTY:app_pc_720,COMPILE_DEFINITIONS>"
+        EPASS_PC_DATA_DIR=".")
+      target_compile_options(test_displayimg PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+      target_link_options(test_displayimg PRIVATE -Wl,--gc-sections,--wrap=realloc,--wrap=strdup,--wrap=readdir,--wrap=stat)
+      target_link_libraries(test_displayimg PRIVATE lvgl m)
+      add_test(NAME displayimg COMMAND test_displayimg)
       add_executable(test_streetpass_notice tests/test_streetpass_notice.c
         src/system/streetpass.c src/system/badge_library.c src/ui_screens/screens/screen_streetpass.c
         src/ui_screens/screens/card_input.c src/ui_screens/screens/badge_editor.c

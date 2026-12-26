@@ -8,6 +8,8 @@ Next 的干员播放目录由板端 `epass-operators` 发布到 `/run/epass-oper
 
 PC 预览将同一份索引放在 `pcdata/run/epass-operators/catalog.json`，视频和图片按 `storage`、`dirName` 映射到 `pcdata/assets/` 或 `pcdata/sd/assets/`。修改素材后通过管理包显式重扫，或把新索引先写入临时文件再改名为 `catalog.json`。Linux 可用 `ctest -R operator_index` 验证父目录监听与替换行为。
 
+Next 板端收到 `epassctl app reload_list` 后先应答，应用清单由 `epass-packages try-refresh` 在后台刷新。扫描期间收到的多个请求合并为下一次扫描。扫描结束后主界面重新读取已发布的清单。安装程序需要核对安装结果时应查询安装作业状态。
+
 ```mermaid
 graph TD
     APP["应用 / IPC"] --> PRTS["PRTS 播放调度"]

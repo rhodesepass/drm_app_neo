@@ -132,6 +132,20 @@ void* apps_ipc_server_thread(void* arg){
             }
 
             if (e & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) {
+                // 客户端超时退出时，完整的刷新通知可能仍在接收队列里。
+                // 只合并这种无参数通知，不能补执行退出或写设置等过期命令。
+                if ((e & EPOLLIN) && (e & (EPOLLHUP | EPOLLRDHUP))) {
+                    for (;;) {
+                        ssize_t r = recv(fd, rxbuf, APPS_IPC_MAX_MSG, 0);
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) break;
+                        if (r == sizeof(ipc_req_type_t) &&
+                            ((ipc_req_t *)rxbuf)->type == IPC_REQ_APPS_RELOAD_LIST) {
+                            apps_ipc_handler(apps, rxbuf, (size_t)r, txbuf, APPS_IPC_MAX_MSG);
+                            break;
+                        }
+                    }
+                }
                 close_fd(epfd, fd);
                 continue;
             }
@@ -162,7 +176,7 @@ void* apps_ipc_server_thread(void* arg){
 
                     if (msg.msg_flags & MSG_TRUNC) {
                         // 对端发的包 > max_msg，被截断了。丢弃并回错误码
-                        (void)send(fd, &ipc_resp_too_large, sizeof(ipc_resp_type_t), 0);
+                        (void)send(fd, &ipc_resp_too_large, sizeof(ipc_resp_type_t), MSG_NOSIGNAL);
                         continue;
                     }
 
@@ -171,7 +185,7 @@ void* apps_ipc_server_thread(void* arg){
 
                     // 由于不需要并发，这里简单阻塞式尝试发送；若 EAGAIN 则本连接可能写缓冲满
                     // 低QPS一般不会发生。严格做法是注册 EPOLLOUT + per-conn 发送队列。
-                    ssize_t w = send(fd, txbuf, (size_t)txlen, 0);
+                    ssize_t w = send(fd, txbuf, (size_t)txlen, MSG_NOSIGNAL);
                     if (w < 0) {
                         perror("send");
                         close_fd(epfd, fd);

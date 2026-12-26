@@ -76,6 +76,10 @@ int apps_init(apps_t *apps, prts_t *prts) {
                         apps_bg_app_check_timer_cb, apps);
 
 #ifndef _WIN32
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+    atomic_init(&apps->catalog_requested, false);
+#endif
+    atomic_init(&apps->reload_pending, false);
     atomic_store(&apps->ipc_running, 1);
     if (pthread_create(&apps->ipc_thread, NULL, apps_ipc_server_thread, apps) != 0) {
         atomic_store(&apps->ipc_running, 0);
@@ -145,6 +149,13 @@ int apps_reload(apps_t *apps) {
 
 static int kill_app_background(int pgid);
 
+void apps_stop_ipc(apps_t *apps) {
+#ifndef _WIN32
+    atomic_store(&apps->ipc_running, 0);
+    pthread_join(apps->ipc_thread, NULL);
+#endif
+}
+
 int apps_destroy(apps_t *apps) {
     prts_timer_cancel(apps->bg_app_check_timer);
 
@@ -165,8 +176,6 @@ int apps_destroy(apps_t *apps) {
         }
     }
 
-    atomic_store(&apps->ipc_running, 0);
-    pthread_join(apps->ipc_thread, NULL);
 #endif
     if (apps->parse_log_f)
         fclose(apps->parse_log_f);

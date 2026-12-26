@@ -4,11 +4,12 @@
 #include "ui_screens/handoff.h"
 #include "ui_screens/ui_backend.h"
 #include "ui_metrics.h"
+#include <limits.h>
 #include <string.h>
 
 static struct {
     lv_obj_t *root, *image, *empty, *message, *counter, *path;
-    char shown[256];
+    char shown[PATH_MAX + 3];
     unsigned revision;
 } view;
 
