@@ -2,14 +2,22 @@
 #include "radio_icons.h"
 #include "ui/font_registry.h"
 #include "ui_screens/handoff.h"
+#include "system/usb_control.h"
 #include <string.h>
 #include "ui_metrics.h"
 #include <epnetwork.h>
 #include <stdatomic.h>
 
 static atomic_int flags = -1, pending, failed;
+static atomic_bool usb_ble;
 static lv_obj_t *strip, *mode;
 static int displayed, strip_width;
+static bool displayed_usb_ble;
+
+bool radio_usb_ble(void)
+{
+    return atomic_load(&usb_ble);
+}
 
 int radio_flight(void)
 {
@@ -29,7 +37,11 @@ void radio_toggle(void)
 void radio_sample(void)
 {
     int request = atomic_load(&pending);
-    int result = request ? epnetwork_flight(request > 0) : 0;
+    // 在执行飞行模式切换前重新核对接管状态。服务忙时保留上次结果。
+    int adapter = usb_control_ble_status();
+    if (adapter >= 0) atomic_store(&usb_ble, adapter != 0);
+    int result = 0;
+    if (request) result = radio_usb_ble() ? -1 : epnetwork_flight(request > 0);
     int value = epnetwork_radio();
     atomic_store(&flags, value);
     if (request) {
@@ -42,21 +54,29 @@ int radio_render(void)
 {
     if (!strip) return 0;
     int value = atomic_load(&flags);
-    if (value == displayed) return strip_width;
+    bool adapter = radio_usb_ble();
+    if (value == displayed && adapter == displayed_usb_ble) return strip_width;
     displayed = value;
+    displayed_usb_ble = adapter;
     char icons[10] = "";
     const char *suffix = "";
-    if (value > 0 && (value & EPNETWORK_FLIGHT)) {
+    if (adapter) {
+        // 蓝牙由电脑接管时，常规蓝牙及擦身图标不再代表本机服务。
+        strcpy(icons, UI_ICON_BLUETOOTH_B);
+        suffix = "USB";
+    } else if (value > 0 && (value & EPNETWORK_FLIGHT)) {
         strcpy(icons, UI_ICON_PLANE);
     } else if (value > 0) {
         if (value & EPNETWORK_BLE) strcat(icons, UI_ICON_BLUETOOTH_B);
         if (value & EPNETWORK_PASS) strcat(icons, UI_ICON_PEOPLE_ARROWS);
+    }
+    if (value > 0 && !(value & EPNETWORK_FLIGHT)) {
         if (value & EPNETWORK_HOTSPOT) {
             strcat(icons, UI_ICON_TOWER_BROADCAST);
-            suffix = "AP";
+            suffix = adapter ? "USB AP" : "AP";
         } else if (value & EPNETWORK_STATION) {
             strcat(icons, UI_ICON_WIFI);
-            suffix = "STA";
+            suffix = adapter ? "USB STA" : "STA";
         }
     }
     lv_label_set_text(strip, icons);
@@ -87,6 +107,7 @@ static lv_obj_t *indicator(lv_obj_t *layer, const lv_font_t *font)
 void radio_init(lv_obj_t *layer)
 {
     displayed = -1;
+    displayed_usb_ble = false;
     strip_width = 0;
     strip = indicator(layer, font_get(FONT_ICON, 27));
     lv_obj_set_style_text_letter_space(strip, S(5), 0);

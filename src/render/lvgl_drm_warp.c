@@ -129,7 +129,9 @@ int lvgl_drm_warp_init(lvgl_drm_warp_t *lvgl_drm_warp,drm_warpper_t *drm_warpper
     // 跨线程服务桥 (告警/确认队列 + timer) 与电量/IPC 组件
     ui_services_init();
     if (ui_battery_init() != 0) return -1;
-    ui_ipc_helper_init(apps);
+    // 副屏退出时 USB 服务可能立即发来 UIX 请求。先建好队列再监听，
+    // 否则唯一的 IPC 线程会在容量仍为零的队列上等待。
+    if (ui_ipc_helper_init(apps) != 0 || apps_start_ipc(apps) != 0) return -1;
     ui_preview_start();   // 命令行 `preview` 时轮播弹窗预览,否则 no-op
     char autostart_notice[256];
     apps_autostart_boot(apps, autostart_notice, sizeof(autostart_notice));

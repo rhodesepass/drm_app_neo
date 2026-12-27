@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "utils/uuid.h"
+#include "apps/usb_plugin.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,6 +73,9 @@ typedef enum { UI_USB_MENU_IDLE, UI_USB_MENU_PENDING, UI_USB_MENU_OK,
                UI_USB_MENU_FAILED } ui_usb_menu_t;
 ui_usb_menu_t ui_backend_usb_menu_open(void);
 ui_usb_menu_t ui_backend_usb_menu_poll(void);
+int ui_backend_usb_plugins(usb_plugin_t *out, int capacity);
+int ui_backend_usb_launch(const usb_plugin_t *plugin);
+bool ui_backend_usb_flight_mode(void);
 
 // ---- 干员列表 ----
 typedef struct {

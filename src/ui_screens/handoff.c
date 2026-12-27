@@ -183,8 +183,8 @@ void hf_menu_item_create(hf_menu_item_t *item, lv_obj_t *parent, int x, const ch
     item->row = hf_row(parent, x, 0, UI_MENU_WIDTH, UI_MENU_ROW_HEIGHT);
     item->number = hf_label_unclipped(item->row, 12, 0, 27, UI_FONT_META, "");
     lv_obj_set_style_text_color(item->number, ui_color(UI_C_MUTED), 0);
-    lv_obj_t *name = hf_label_unclipped(item->row, 42, 0, 122, UI_FONT_HEAD, text);
-    hf_center_label(name, 42, UI_MENU_ROW_HEIGHT / 2);
+    item->name = hf_label_unclipped(item->row, 42, 0, 122, UI_FONT_HEAD, text);
+    hf_center_label(item->name, 42, UI_MENU_ROW_HEIGHT / 2);
     item->arrow = hf_label_unclipped(item->row, 172, 0, 20, UI_FONT_HEAD, "›");
     hf_center_label(item->arrow, 172, UI_MENU_ROW_HEIGHT / 2);
     lv_obj_add_flag(item->arrow, LV_OBJ_FLAG_HIDDEN);

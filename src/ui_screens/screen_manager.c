@@ -64,7 +64,7 @@ static screen_entry_t pages[SCREEN_COUNT] = {
     [SCREEN_SPINNER] = {screen_spinner_create},
     [SCREEN_WARNING] = {screen_warning_create},
     [SCREEN_CONFIRM] = {screen_confirm_create},
-    [SCREEN_USBSELECT] = {screen_usbselect_create},
+    [SCREEN_USBSELECT] = {screen_usbselect_create, screen_usbselect_tick, screen_usbselect_key},
     [SCREEN_FIDO] = {screen_fido_create, NULL, screen_fido_key},
     [SCREEN_MAINTAIN] = {screen_maintain_create, screen_maintain_tick, screen_maintain_key},
     [SCREEN_CLOCK] = {screen_clock_create, screen_clock_tick, screen_clock_key},
@@ -408,7 +408,6 @@ bool screens_handle_key(uint32_t key)
     }
     if (key == LV_KEY_ESC) {
         if (current == SCREEN_CONFIRM) screen_confirm_escape();
-        else if (current == SCREEN_USBSELECT) screen_usbselect_escape();
         else screen_show(SCREEN_MAINMENU);
         return true;
     }

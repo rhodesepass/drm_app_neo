@@ -3,6 +3,7 @@
 #include "screen_common.h"
 #include "screen_manager.h"
 #include "system/bmc_ble_ctrl.h"
+#include "ui/radio.h"
 #include "ui_metrics.h"
 #include "ui_screens/handoff.h"
 
@@ -48,11 +49,13 @@ static struct {
     char nc_code[8];
     char nc_client[32];
     bool pair_window_active;
+    bool usb_ble;
     uint32_t last_poll_ms;
 } ui;
 
 static int total_items(void)
 {
+    if (ui.usb_ble) return 1;
     /* 0: 返回设置, 1: 配对新设备, 2..2+bond_count-1: bonds, last (if bond_count>0): 清除全部设备 */
     return 2 + ui.bond_count + (ui.bond_count > 0 ? 1 : 0);
 }
@@ -82,6 +85,12 @@ static void close_pair_if_open(void)
 
 static void refresh_backend(void)
 {
+    ui.usb_ble = radio_usb_ble();
+    if (ui.usb_ble) {
+        ui.focus = 0;
+        ui.bond_count = 0;
+        return;
+    }
     (void)bmc_ble_get_name(&ui.name_info);
     int n = bmc_ble_list_bonds(ui.bonds);
     ui.bond_count = n > 0 ? n : 0;
@@ -99,7 +108,7 @@ static void render(void)
 
     char header_name[64];
     snprintf(header_name, sizeof(header_name), "名称：%s", display_device_name());
-    set_text(ui.sub_name, header_name);
+    set_text(ui.sub_name, ui.usb_ble ? "电脑正使用本机蓝牙" : header_name);
 
     if (ui.mode == BT_VIEW_LIST) {
         int count = total_items();
@@ -132,7 +141,9 @@ static void render(void)
             if (set_text(ui.row_val[i], val)) hf_center_label(ui.row_val[i], 210, 21);
             hf_row_selected(ui.row[i], idx == ui.focus);
         }
-        if (ui.focus == 1)
+        if (ui.usb_ble)
+            set_text(ui.note, "手机蓝牙管理已暂停。请切换 USB 模式或拔线后再配对。");
+        else if (ui.focus == 1)
             set_text(ui.note, "打开扫码配对与 6 位比对码窗口（120 秒有效）。");
         else if (ui.focus >= 2 && ui.focus < 2 + ui.bond_count)
             set_text(ui.note, "轻触解绑该设备；最多保留 8 台（LRU 淘汰）。");
@@ -292,6 +303,13 @@ bool screen_bluetooth_key(uint32_t key)
 
 void screen_bluetooth_tick(void)
 {
+    if (ui.usb_ble != radio_usb_ble()) {
+        close_pair_if_open();
+        ui.mode = BT_VIEW_LIST;
+        ui.focus = 1;
+        refresh_backend();
+        render();
+    }
     if (ui.mode != BT_VIEW_PAIR_QR && ui.mode != BT_VIEW_PAIR_NC) return;
     if (lv_tick_elaps(ui.last_poll_ms) < BT_POLL_MS) return;
     ui.last_poll_ms = lv_tick_get();

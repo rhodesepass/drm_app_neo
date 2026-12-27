@@ -38,10 +38,13 @@ void apps_sort_extension_only_last(apps_t *apps)
     if (!apps || apps->app_count <= 0) return;
     int n = apps->app_count > APPS_MAX ? APPS_MAX : apps->app_count;
     int map[APPS_MAX], next = 0;
-    for (int extension_only = 0; extension_only <= 1; ++extension_only)
-        for (int i = 0; i < n; ++i)
-            if ((apps->apps[i].type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) == extension_only)
-                map[i] = next++;
+    for (int group = 0; group < 3; ++group)
+        for (int i = 0; i < n; ++i) {
+            const app_entry_t *app = &apps->apps[i];
+            int rank = app->usb_mode.hide_from_apps ? 2 :
+                       app->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY ? 1 : 0;
+            if (rank == group) map[i] = next++;
+        }
     apply_order(apps, map, n);
 }
 
@@ -51,6 +54,8 @@ bool apps_move(apps_t *apps, int from, int to, const uuid_t *expected)
     int n = apps->app_count;
     bool ok = from >= 0 && to >= 0 && from < n && to < n &&
               (from - to == 1 || to - from == 1) &&
+              !apps->apps[from].usb_mode.hide_from_apps &&
+              !apps->apps[to].usb_mode.hide_from_apps &&
               uuid_compare(expected, &apps->apps[from].uuid) &&
               (apps->apps[from].type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) ==
               (apps->apps[to].type == APP_TYPE_FOREGROUND_EXTENSION_ONLY);

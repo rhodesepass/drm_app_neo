@@ -10,7 +10,7 @@ lv_obj_t *hf_row(lv_obj_t *parent, int x, int y, int w, int h);
 void hf_row_selected(lv_obj_t *row, bool selected);
 lv_obj_t *hf_corner_icon(lv_obj_t *row, const char *glyph);
 typedef struct {
-    lv_obj_t *row, *number, *arrow;
+    lv_obj_t *row, *number, *arrow, *name;
 } hf_menu_item_t;
 
 void hf_menu_item_create(hf_menu_item_t *item, lv_obj_t *parent, int x, const char *text);
