@@ -448,6 +448,7 @@
 #define EXITCODE_SHUTDOWN 3
 #define EXITCODE_FORMAT_SD_CARD 4
 #define EXITCODE_SRGN_CONFIG 5
+#define EXITCODE_WIFI_DISPLAY 6
 
 
 // ========== Display Image Configuration ==========

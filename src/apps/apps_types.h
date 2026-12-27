@@ -34,7 +34,7 @@ typedef struct {
     char app_dir[128];
 #if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
     char package_id[128];
-    bool manual_install;
+    bool manual_install, keep_running;
 #endif
     app_type_t type;
     usb_plugin_t usb_mode;

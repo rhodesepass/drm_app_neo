@@ -313,7 +313,7 @@ int main(int argc, char *argv[]){
     overlay_abort(&g_overlay);
     prts_timer_destroy(&g_prts_timer);
     lvgl_drm_warp_destroy(&g_lvgl_drm_warp);
-    apps_destroy(&g_apps);
+    apps_destroy(&g_apps, g_exitcode == EXITCODE_APPSTART || g_exitcode == EXITCODE_WIFI_DISPLAY);
     overlay_destroy(&g_overlay);
     mediaplayer_stop(&g_mediaplayer);
     mediaplayer_destroy(&g_mediaplayer);

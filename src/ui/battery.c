@@ -40,6 +40,12 @@ static int g_bars;
 static pthread_t g_sample_thread;
 static atomic_int g_sample_run = 0;
 static atomic_int g_sample = -1;
+static atomic_uint alerts;
+
+unsigned ui_battery_alerts(void)
+{
+    return atomic_load(&alerts);
+}
 
 extern settings_t g_settings;
 
@@ -169,6 +175,7 @@ static void ui_clock_timer_cb(lv_timer_t *timer)
 static void ui_battery_timer_cb(lv_timer_t * timer){
     int sample = atomic_load(&g_sample);
     if (sample < 0) {
+        atomic_store(&alerts, 0);
         g_low_bat_count = 0;
         g_bars = 0;
         lv_label_set_text(g_battery_obj, "");
@@ -193,6 +200,8 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
 
     if (!charging && capacity <= UI_BATTERY_EMPTY_PERCENT) {
         g_low_bat_count++;
+        atomic_store(&alerts, 4u | (g_low_bat_count >= UI_BATTERY_LOW_BAT_WARNING_THRESHOLD ? 1u : 0u) |
+            (g_low_bat_count >= UI_BATTERY_LOW_BAT_TRIP_THRESHOLD && g_settings.ctrl_word.lowbat_trip ? 2u : 0u));
         if (g_low_bat_count == UI_BATTERY_LOW_BAT_WARNING_THRESHOLD) {
             log_warn("low battery warning");
             ui_warning(UI_WARNING_LOW_BATTERY);
@@ -206,6 +215,7 @@ static void ui_battery_timer_cb(lv_timer_t * timer){
     }
     else {
         g_low_bat_count = 0;
+        atomic_store(&alerts, 4u);
     }
 }
 

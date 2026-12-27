@@ -53,7 +53,9 @@ typedef struct {
 | `IPC_RESP_ERROR_LENGTH_MISMATCH` | 收到包长度与该 type 期望长度不符 |
 | `IPC_RESP_ERROR_UNKNOWN` | 未知请求类型 |
 
-## 操作清单（`IPC_REQ_MAX = 20`）
+## 操作清单（`IPC_REQ_MAX = 25`）
+
+D1s 扩展请求以 `src/apps/ipc_common.h` 为准。20 刷新应用列表，21 触发干员互动，22 查询动作状态，23 读写菜单设置。24（`IPC_REQ_RUNTIME_FLAGS`）无请求体，成功时响应体为一个小端 32 位无符号整数。位 0 表示低电量告警条件已达到，位 1 表示已发起低电量关机，位 2 表示前两位有效，位 3 表示临时闭锁自动切换。主界面退出后不应沿用旧值。
 
 按子模块分组，枚举值见 `src/apps/ipc_common.h`。
 

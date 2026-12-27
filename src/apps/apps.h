@@ -7,7 +7,7 @@ int apps_init(apps_t *apps,prts_t *prts);
 // UI 转发队列初始化成功后、启动后台应用前调用。
 int apps_start_ipc(apps_t *apps);
 void apps_stop_ipc(apps_t *apps);
-int apps_destroy(apps_t *apps);
+int apps_destroy(apps_t *apps, bool handoff);
 
 // 依次稳定排列普通应用、仅扩展名应用、隐藏的 USB 插件，
 // 并同步更新各条目的 index 与 extmap 中的 app 指针。

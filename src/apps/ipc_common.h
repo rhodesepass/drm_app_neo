@@ -205,7 +205,8 @@ typedef enum {
     IPC_REQ_SPINE_STATUS = 22,
 
     IPC_REQ_MENU_SETTINGS = 23,
-    IPC_REQ_MAX = 24,
+    IPC_REQ_RUNTIME_FLAGS = 24,
+    IPC_REQ_MAX = 25,
 } ipc_req_type_t;
 
 typedef struct {
@@ -256,10 +257,11 @@ typedef struct {
         ipc_resp_uix_session_poll_data_t uix_session_poll;
         ipc_resp_spine_status_data_t spine_status;
         uint8_t menu_settings[8];
+        uint32_t runtime_flags;
     };
 } ipc_resp_t;
 
-const static ipc_resp_t ipc_resp_too_large = {
+static const ipc_resp_t ipc_resp_too_large = {
     .type = IPC_RESP_ERROR_MSG_TOO_LONG,
 };
 

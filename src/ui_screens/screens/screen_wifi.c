@@ -19,9 +19,9 @@ typedef struct epnetwork_ui epnetwork_ui_t;
 static void epnetwork_ui_destroy(epnetwork_ui_t *view);
 
 enum page { MENU, NETWORKS, SSID, PASSWORD, CODE };
-enum operation { REFRESH, SCAN, CREATE_AP, JOIN, STOP, FORGET, ISSUE_PAIR };
+enum operation { REFRESH, SCAN, CREATE_AP, JOIN, STOP, FORGET, ISSUE_PAIR, TOGGLE_KEEP };
 enum code_mode { PAIR_CODE, WIFI_CODE, DEVICE_CODE };
-enum menu_item { MENU_EXIT, MENU_SCAN, MENU_MANUAL, MENU_AP, MENU_QR, MENU_STOP, MENU_FORGET };
+enum menu_item { MENU_EXIT, MENU_SCAN, MENU_MANUAL, MENU_KEEP, MENU_AP, MENU_QR, MENU_STOP, MENU_FORGET };
 
 struct epnetwork_ui {
     lv_obj_t *root, *title, *summary, *notice, *hint, *qr;
@@ -29,7 +29,7 @@ struct epnetwork_ui {
     enum page page;
     int selected, count;
     bool working, status_valid, password_required, pending_tap;
-    bool pair_failed, open_input;
+    bool pair_failed, open_input, keep, next_keep;
     epnetwork_lease_t lease;
     char saved[33], next_saved[33];
     enum code_mode code;
@@ -46,7 +46,7 @@ struct epnetwork_ui {
 };
 
 static const char *const menu[] = {
-    "返回设置", "扫描附近网络", "手动输入网络", "创建临时热点", "查看连接二维码", "关闭临时热点", "忘记已保存网络",
+    "返回设置", "扫描附近网络", "手动输入网络", "保持 Wi-Fi 连接", "创建临时热点", "查看连接二维码", "关闭临时热点", "忘记已保存网络",
 };
 
 
@@ -59,11 +59,13 @@ static void *perform(void *opaque)
     case CREATE_AP: view->result = epnetwork_acquire(&view->lease, EPNETWORK_AP, &view->next_status); break;
     case JOIN: view->result = epnetwork_trial(view->ssid, view->password); break;
     case STOP: view->result = epnetwork_release(&view->lease); break;
+    case TOGGLE_KEEP: view->result = epnetwork_set_keep(!view->keep); break;
     case FORGET: view->result = epnetwork_forget(); break;
     case ISSUE_PAIR: view->result = epnetwork_pair_qr(view->next_pair, sizeof(view->next_pair)); break;
     }
     if (epnetwork_saved_name(view->next_saved) < 0) view->next_saved[0] = 0;
-    view->status_result = epnetwork_status(&view->next_status);
+    view->next_keep = epnetwork_get_keep() > 0;
+    view->status_result = epnetwork_display_status(&view->next_status);
     atomic_store(&view->finished, true);
     return NULL;
 }
@@ -105,7 +107,7 @@ static void render(epnetwork_ui_t *view)
     const char *title = "无线网络";
     static const char *const help[] = {
         "回到连接与设备。", "搜索附近的 2.4 GHz 网络。", "输入隐藏网络的名称和密码。",
-        "创建用于手机管理的临时热点。", "显示配对码、热点或设备链接。",
+        "自动连接已保存的网络。", "创建用于手机管理的临时热点。", "显示配对码、热点或设备链接。",
         "断开本页创建的热点。", "删除已保存的 Wi-Fi 凭据。"
     };
     const char *hint = view->page == MENU ? help[view->selected] : "滑动选择　轻触确认　长按返回";
@@ -183,6 +185,7 @@ static void render(epnetwork_ui_t *view)
         const char *name = view->page == MENU ? menu[index] :
             index == view->count ? "手动输入网络" : view->aps[index].ssid;
         if (view->page == MENU && index == MENU_EXIT) strcpy(value, "‹");
+        if (view->page == MENU && index == MENU_KEEP) strcpy(value, view->keep ? "开启" : "关闭");
         if (view->page == NETWORKS && index < view->count)
             snprintf(value, sizeof(value), "%d dBm", view->aps[index].rssi);
         lv_label_set_text(view->names[i], name);
@@ -202,6 +205,7 @@ static void complete(epnetwork_ui_t *view)
 {
     pthread_join(view->thread, NULL);
     view->working = false;
+    view->keep = view->next_keep;
     strcpy(view->saved, view->next_saved);
     view->refreshed = lv_tick_get();
     const epnetwork_status_t *next = &view->next_status;
@@ -218,7 +222,9 @@ static void complete(epnetwork_ui_t *view)
         if (view->job == ISSUE_PAIR) {
             view->pair_failed = true;
             lv_label_set_text_fmt(view->notice, "无法生成配对码（%d）", -view->result);
-        } else if (view->result == -EBUSY && view->job == SCAN)
+        } else if (view->result == -ENOENT && view->job == TOGGLE_KEEP)
+            lv_label_set_text(view->notice, "请先保存 Wi-Fi。");
+        else if (view->result == -EBUSY && view->job == SCAN)
             lv_label_set_text(view->notice, "请先断开热点或退出无线副屏，再扫描。");
         else if (view->result == -EINVAL && view->job == JOIN)
             lv_label_set_text(view->notice, "密码须为 8–63 字节，开放网络留空。");
@@ -226,6 +232,8 @@ static void complete(epnetwork_ui_t *view)
         else if (view->result == -EBUSY) lv_label_set_text(view->notice, "Wi-Fi 正在使用，请先结束当前会话。");
         else if (view->job == JOIN) lv_label_set_text(view->notice, "试连或保存失败，请检查网络和密码。");
         else lv_label_set_text_fmt(view->notice, "操作失败（%d）", -view->result);
+    } else if (view->job == TOGGLE_KEEP) {
+        lv_label_set_text(view->notice, "");
     } else if (view->job == SCAN) {
         view->count = view->result;
         switch_page(view, NETWORKS);
@@ -324,6 +332,7 @@ static bool epnetwork_ui_update(epnetwork_ui_t *view, media_action_t action)
             switch (view->selected) {
             case MENU_SCAN: if (start(view, SCAN)) lv_label_set_text(view->notice, "正在扫描附近网络…"); break;
             case MENU_MANUAL: manual_network(view); break;
+            case MENU_KEEP: start(view, TOGGLE_KEEP); break;
             case MENU_AP:
                 if (view->status_valid && view->status.mode == EPNETWORK_AP) {
                     switch_page(view, CODE);

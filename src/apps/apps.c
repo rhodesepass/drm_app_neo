@@ -28,6 +28,12 @@
 #include "apps/ipc_server.h"
 #endif
 
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && !defined(_WIN32)
+#include "bg_handoff.h"
+#include <linux/close_range.h>
+#include <sys/syscall.h>
+#endif
+
 static void apps_bg_app_check_timer_cb(void *userdata, bool is_last) {
     apps_t *apps = (apps_t *)userdata;
 #ifndef _WIN32
@@ -63,6 +69,16 @@ int apps_init(apps_t *apps, prts_t *prts) {
     // SD 热插拔:无条件两边都扫,目录打不开时 apps_cfg_scan 返回 0 是安全空操作。
     int errcnt = apps_cfg_scan(apps, APPS_DIR, APP_SOURCE_NAND);
     errcnt += apps_cfg_scan(apps, APPS_DIR_SD, APP_SOURCE_SD);
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && !defined(_WIN32)
+    for (int i = 0; i < apps->app_count; ++i) {
+        app_entry_t *app = &apps->apps[i];
+        if (app->type == APP_TYPE_BACKGROUND && app->keep_running) {
+            char uuid[37];
+            uuid_format(&app->uuid, uuid);
+            app->pid = bg_restore(uuid, app->executable_path);
+        }
+    }
+#endif
     apps_order_load(apps);
     apps_sort_extension_only_last(apps);
 
@@ -175,13 +191,21 @@ void apps_stop_ipc(apps_t *apps) {
 #endif
 }
 
-int apps_destroy(apps_t *apps) {
+int apps_destroy(apps_t *apps, bool handoff) {
+    (void)handoff;
     prts_timer_cancel(apps->bg_app_check_timer);
 
 #ifndef _WIN32
-    //kill all background apps
     for (int i = 0; i < apps->app_count; i++) {
         if (apps->apps[i].type == APP_TYPE_BACKGROUND && apps->apps[i].pid != -1) {
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+            app_entry_t *app = &apps->apps[i];
+            if (handoff && app->keep_running) {
+                char uuid[37];
+                uuid_format(&app->uuid, uuid);
+                if (bg_save(uuid, app->executable_path, app->pid)) continue;
+            }
+#endif
             kill_app_background(apps->apps[i].pid);
         }
     }
@@ -275,6 +299,10 @@ static int launch_app_background(const char *basename, const char *working_dir,
 
     if (pid == 0) {
         close(report[0]);
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET) && defined(SYS_close_range)
+        /* 长驻进程不能继承主界面的文件、设备和锁，错误管道保留到 exec。 */
+        syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC);
+#endif
         if (setpgid(0, 0) == 0 && chdir(working_dir) == 0)
             execl(resolved, basename, arg_path, (char *)NULL);
         int error = errno;

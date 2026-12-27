@@ -15,6 +15,7 @@
 #include <utils/settings.h>
 #include <render/mediaplayer.h>
 #include <overlay/transitions.h>
+#include "ui/battery.h"
 extern settings_t g_settings;
 extern mediaplayer_t g_mediaplayer;
 // =========================================
@@ -690,6 +691,11 @@ int apps_ipc_handler(apps_t *apps, uint8_t* rxbuf, size_t rxlen,uint8_t* txbuf, 
 #if !EPASS_PLATFORM_F1C
         case IPC_REQ_MENU_SETTINGS:
             return handle_menu_settings(req, resp);
+        case IPC_REQ_RUNTIME_FLAGS:
+            resp->type = IPC_RESP_OK;
+            resp->runtime_flags = ui_battery_alerts() |
+                (apps->prts && atomic_load(&apps->prts->is_auto_switch_blocked) ? 8u : 0u);
+            return calculate_ipc_resp_size_by_req(req->type);
 #endif
         case IPC_REQ_SETTINGS_SET:
             return handle_settings_set(req, resp);

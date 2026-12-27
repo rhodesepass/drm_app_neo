@@ -176,6 +176,10 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
     if (type && type[0] != '\0') {
         if (strcmp(type, "bg") == 0) {
             app->type = APP_TYPE_BACKGROUND;
+#if !EPASS_PLATFORM_F1C && !defined(EPASS_PC_TARGET)
+            app->keep_running = source == APP_SOURCE_NAND &&
+                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "keep_running"));
+#endif
         }
         else if (strcmp(type, "fg") == 0) {
             app->type = APP_TYPE_FOREGROUND;
