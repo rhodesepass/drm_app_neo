@@ -1,5 +1,6 @@
 #pragma once
 #include "utils/uuid.h"
+#include "apps/usb_plugin.h"
 #include "utils/timer.h"
 #include "config.h"
 #include <prts/prts.h>
@@ -36,6 +37,7 @@ typedef struct {
     bool manual_install;
 #endif
     app_type_t type;
+    usb_plugin_t usb_mode;
 
     // background app 专属参数
     atomic_int pid;

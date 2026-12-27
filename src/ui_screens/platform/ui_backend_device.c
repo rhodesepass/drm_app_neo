@@ -4,8 +4,10 @@
 // 逻辑搬自原 actions_settings/sysinfo/displayimg/oplist/apps。
 //
 #include "ui_screens/ui_backend.h"
+#include "ui_screens/screens/screen_usbselect.h"
 #include "ui_screens/ui_services.h"
 #include "ui/ui_theme.h"
+#include "ui/radio.h"
 
 #include <lvgl/lvgl.h>   // LV_KEY_*
 #include "config.h"
@@ -665,11 +667,41 @@ void ui_backend_catalog_save_order(bool applications)
 }
 
 // ================= 应用列表 (原 actions_apps.c) =================
-int ui_backend_applist_count(void) { return s_apps ? s_apps->app_count : 0; }
-void ui_backend_reload_applist(void) { if (s_apps) apps_reload(s_apps); }
+int ui_backend_usb_plugins(usb_plugin_t *out, int capacity)
+{
+    return apps_usb_plugins(s_apps, out, capacity);
+}
+
+int ui_backend_usb_launch(const usb_plugin_t *plugin)
+{
+    return apps_launch_usb_plugin(s_apps, plugin);
+}
+
+bool ui_backend_usb_flight_mode(void)
+{
+#ifdef EPASS_RADIO
+    return radio_flight() == 1;
+#else
+    return false;
+#endif
+}
+
+int ui_backend_applist_count(void)
+{
+    int count = s_apps ? s_apps->app_count : 0;
+    while (count && s_apps->apps[count - 1].usb_mode.hide_from_apps) --count;
+    return count;
+}
+
+void ui_backend_reload_applist(void)
+{
+    if (!s_apps) return;
+    apps_reload(s_apps);
+    screen_usbselect_reload();
+}
 bool ui_backend_applist_get(int idx, ui_app_entry_t *out)
 {
-    if (!s_apps || idx < 0 || idx >= s_apps->app_count) return false;
+    if (idx < 0 || idx >= ui_backend_applist_count()) return false;
     app_entry_t *a = &s_apps->apps[idx];
     out->name      = a->app_name;
     out->desc      = a->description;
@@ -695,7 +727,7 @@ bool ui_backend_applist_get(int idx, ui_app_entry_t *out)
 
 bool ui_backend_applist_set_autostart(int idx, const uuid_t *uuid, bool enabled)
 {
-    if (!s_apps || idx < 0 || idx >= s_apps->app_count) return false;
+    if (idx < 0 || idx >= ui_backend_applist_count()) return false;
     const app_entry_t *app = &s_apps->apps[idx];
     return app->type == APP_TYPE_BACKGROUND && uuid_compare(uuid, &app->uuid) &&
            apps_autostart_set(s_apps, uuid, enabled);
@@ -839,7 +871,7 @@ bool ui_backend_catalog_delete(bool applications, int index, const uuid_t *uuid,
 }
 bool ui_backend_applist_select(int idx)
 {
-    if (!s_apps || idx < 0 || idx >= s_apps->app_count) return false;
+    if (idx < 0 || idx >= ui_backend_applist_count()) return false;
     app_entry_t *a = &s_apps->apps[idx];
     switch (a->type) {
         case APP_TYPE_FOREGROUND_EXTENSION_ONLY:

@@ -601,6 +601,17 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_compile_definitions(test_usb_control PRIVATE USB_CONTROL_PATH="./usb-test.sock")
     target_compile_options(test_usb_control PRIVATE -Wall -Wextra -Werror -UNDEBUG)
     add_test(NAME usb_control COMMAND test_usb_control)
+    set(USB_PLUGIN_TEST_SOURCES
+      src/apps/apps.c src/apps/apps_sort.c src/apps/apps_cfg_parse.c src/apps/extmap.c
+      src/utils/cJSON.c src/utils/misc.c src/utils/uuid.c src/utils/log.c src/utils/respath.c)
+    add_executable(test_usb_plugins tests/test_usb_plugins.c ${USB_PLUGIN_TEST_SOURCES})
+    target_include_directories(test_usb_plugins PRIVATE src ${LIBDRM_INCLUDE_DIRS})
+    target_compile_definitions(test_usb_plugins PRIVATE EPASS_PC_TARGET EPASS_PC_DATA_DIR="."
+      EPASS_PLATFORM_F1C=0 APP_RELEASE USE_720_1280_SCREEN APPSTART_PATH="./appstart")
+    target_compile_options(test_usb_plugins PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+    target_link_options(test_usb_plugins PRIVATE -Wl,--gc-sections)
+    target_link_libraries(test_usb_plugins PRIVATE m pthread)
+    add_test(NAME usb_plugins COMMAND test_usb_plugins)
     add_executable(test_streetpass tests/test_streetpass.c src/system/streetpass.c src/system/badge_library.c
       src/ui_screens/screens/card_input.c src/ui_screens/screens/badge_editor.c src/utils/cJSON.c)
     target_include_directories(test_streetpass PRIVATE src)
@@ -609,15 +620,16 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(test_streetpass PRIVATE ZLIB::ZLIB m)
     add_test(NAME streetpass COMMAND test_streetpass)
     if(TARGET_PC)
-      add_executable(test_usbselect tests/test_usbselect.c src/ui/uix_session.c
+      add_executable(test_usbselect tests/test_usbselect.c src/ui/uix_session.c ${USB_PLUGIN_TEST_SOURCES}
         src/ui_screens/screens/screen_usbselect.c src/ui_screens/screens/screen_common.c
         src/ui_screens/styles.c src/ui_screens/handoff.c src/ui/ui_theme.c
-        src/ui/font_registry.c src/utils/respath.c src/utils/log.c)
+        src/ui/font_registry.c)
       target_include_directories(test_usbselect PRIVATE src src/ui_screens src/ui_screens/screens
         ${FREETYPE_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIRS})
       target_compile_definitions(test_usbselect PRIVATE EPASS_PC_TARGET APP_RELEASE
-        USE_720_1280_SCREEN EPASS_PLATFORM_F1C=0 _DEFAULT_SOURCE)
-      target_compile_options(test_usbselect PRIVATE -UNDEBUG)
+        USE_720_1280_SCREEN EPASS_PLATFORM_F1C=0 _DEFAULT_SOURCE APP_BMC_HCI_PATH="/dev/null")
+      target_compile_options(test_usbselect PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+      target_link_options(test_usbselect PRIVATE -Wl,--gc-sections -Wl,--wrap=get_mono_us)
       target_link_libraries(test_usbselect PRIVATE lvgl ${PNG_LIBRARIES} ${FREETYPE_LIBRARIES} ZLIB::ZLIB m pthread)
       add_dependencies(test_usbselect app_pc_720)
       add_test(NAME usbselect COMMAND test_usbselect)

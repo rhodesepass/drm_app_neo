@@ -19,6 +19,8 @@
   - `recvmsg` + `MSG_TRUNC` 探测超限包，超限直接丢弃并回 `IPC_RESP_ERROR_MSG_TOO_LONG`
 - `listen` backlog：`APPS_IPC_BACKLOG` = 16
 
+启动时先初始化 UI 转发队列和 LVGL 定时器，再开始监听，最后启动后台应用。主界面从前台应用返回时，客户端可能暂时找不到套接字或收到连接拒绝，可稍后重试。首次连接成功后即可发起 USB 选单请求。Linux PC 上可在没有其他播放器占用套接字时运行 `python3 tests/test_uix_options.py build_pc --startup-only`，使用 SDL 的无显示后端检查这一时序。
+
 ## 消息格式
 
 定长 tag-union，不是变长序列化协议。
@@ -124,15 +126,19 @@ IPC 23 的字段按响应中的字节下标编号。0 为亮度（1～9），1 �
 | `UIX_PENDING` | 等待用户操作 |
 | `UIX_CONFIRMED` | 确认框选“是”，或选择框选中一项（结果见 `choice`） |
 | `UIX_DENIED` | 用户选“否”/取消 |
-| `UIX_CANCELLED` | 发起方 `SESSION_CANCEL` 主动撤回 |
+| `UIX_CANCELLED` | 发起方主动撤回，或主界面已处理 USB 插件选择 |
 | `UIX_TIMEOUT` | `timeout_ms` 到期无人操作 |
 | `UIX_NOT_FOUND` | `session_id` 不匹配（会话已被顶掉或不存在） |
 
-`func_mask` 的低 5 位按 `uix_usb_choice_t` 的编号表示可用模式。bit0 为 MTP，bit1 为管理 APP，bit2 为 FIDO，bit3 为仅充电，bit4 为蓝牙适配器（`ble`）。bit8～12 按同一顺序标记当前模式，最多一位。低位图为空时沿用旧协议的前四项。
+`func_mask` 的低 4 位按 `uix_usb_choice_t` 的编号表示可用内置模式。bit0 为 MTP，bit1 为管理 APP，bit2 为 FIDO，bit3 为仅充电。bit8～11 按同一顺序标记当前内置模式，最多一位。低位图为空时沿用旧协议的前四项。旧服务的 bit4 和 bit12 不再产生单独的蓝牙入口。
 
-bit16 表示从设置主动打开选单，bit17 表示已连接电脑，bit18 表示蓝牙接管失败，重新显示选单时提示重试。蓝牙适配器要求 bit4 和 bit17 同时有效。确认后返回 `choice=4`，USB 服务仅在本次连接接管蓝牙。USB 副屏由主界面单独启动，成功时返回 `UIX_CANCELLED`。本次扩展保持请求和回复长度不变。
+bit16 表示从设置主动打开选单，bit17 表示已连接电脑，bit18 表示上次蓝牙接管失败，bit19 表示服务支持 USB 插件，bit20 表示上次插件启动失败。仅当 bit17 和 bit19 同时有效时，主界面才枚举应用目录中已选用的 [USB 模式插件](../README.md#usb-模式插件)。插件共用 bit19，请求和回复长度不变。
 
-D1s 主界面的无线状态采样线程通过 `/tmp/usb_aio_ctl.sock`（`SOCK_SEQPACKET`）查询 `status`。回复中的 `func=ble` 表示 USB 服务当前处于蓝牙模式，`preferred` 只表示首选模式。打开 USB 选单仍使用同一套接字的 `menu` 命令。
+D1s 主界面通过 `/tmp/usb_aio_ctl.sock`（`SOCK_SEQPACKET`）发送 `menu` 打开选单，发送 `status` 查询当前模式。`plugin=1` 时 `func` 为当前插件 ID，`preferred` 只表示首选模式。无线状态采样线程根据 `func=ble` 更新蓝牙接管提示。
+
+- 选择内置模式返回 `UIX_CONFIRMED` 和对应的 `choice`。USB 服务负责停止已运行的插件并切换模式。
+- 重选当前插件返回 `UIX_CANCELLED`，保留运行中的实例。切换到另一个插件时，主界面先发送 `release`，收到 `OK` 后每隔约 75 ms 查询 `status`，直到 `plugin=0`。整个切换请求最多等待 4 秒。选单撤销、超时或目录重载会取消待启动项。
+- 启动前按应用 UUID 和插件 ID 重新查找可执行文件。主界面交付启动请求后返回 `UIX_CANCELLED`，插件自行锁定 `/run/epass-usb-plugin.lock`，通过持续连接发送 `acquire <id>`。收到 `OK` 后接管 USB，收到 `stop` 或连接关闭时清理并释放锁。插件启动失败可以通过持续连接报告 `failed`。
 
 ## 两个跨线程机制
 

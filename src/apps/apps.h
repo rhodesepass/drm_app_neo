@@ -8,7 +8,7 @@ int apps_init(apps_t *apps,prts_t *prts);
 int apps_start_ipc(apps_t *apps);
 int apps_destroy(apps_t *apps);
 
-// 将只能通过扩展名启动的应用 (APP_TYPE_FOREGROUND_EXTENSION_ONLY) 稳定排到列表末尾，
+// 依次稳定排列普通应用、仅扩展名应用、隐藏的 USB 插件，
 // 并同步更新各条目的 index 与 extmap 中的 app 指针。
 void apps_sort_extension_only_last(apps_t *apps);
 bool apps_move(apps_t *apps, int from, int to, const uuid_t *expected);
@@ -27,5 +27,5 @@ bool apps_start_background(app_entry_t *app);
 void apps_autostart_boot(apps_t *apps, char *notice, size_t capacity);
 bool apps_autostart_enabled(const apps_t *apps, const uuid_t *uuid);
 bool apps_autostart_set(apps_t *apps, const uuid_t *uuid, bool enabled);
-bool apps_usb_display_available(void);
-int apps_launch_usb_display(void);
+int apps_usb_plugins(apps_t *apps, usb_plugin_t *out, int capacity);
+int apps_launch_usb_plugin(apps_t *apps, const usb_plugin_t *plugin);

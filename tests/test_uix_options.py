@@ -1,4 +1,6 @@
-"""在独立 X 显示上运行：xvfb-run -a python3 tests/test_uix_options.py build_pc"""
+"""完整交互用 xvfb-run -a python3 tests/test_uix_options.py build_pc。
+仅验证 IPC 启动顺序用 python3 tests/test_uix_options.py build_pc --startup-only。
+"""
 
 import os
 from pathlib import Path
@@ -92,15 +94,37 @@ def exercise_usb_timeout(return_page):
     assert struct.unpack("<II", call(18, session)) == (4, 0)
 
 
-def run(build, width, work):
+def exercise_startup(proc):
+    # 模拟前台应用退出后 USB 服务抢先重连，不能等 LVGL 启动日志出现才发请求。
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            session = call(17, struct.pack("<II", 15 | USB_MANUAL, 10000))
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            if proc.poll() is not None or time.monotonic() > deadline:
+                raise
+            time.sleep(.00025)
+    assert struct.unpack("<I", session)[0] != 0
+    until(current_page, 10)
+    assert call(20) == b""
+    assert call(19, session) == b""
+    until(current_page, 3)
+
+
+def run(build, width, work, startup_only=False):
     if SOCKET.exists():
         raise RuntimeError(f"已有播放器占用 {SOCKET}")
-    env = dict(os.environ, SDL_VIDEODRIVER="x11")
+    env = dict(os.environ, SDL_VIDEODRIVER="dummy" if startup_only else "x11")
     log = work / f"app-{width}.log"
     with log.open("wb") as output:
         proc = subprocess.Popen([build / f"app_pc_{width}"], env=env, cwd=work,
                                 stdout=output, stderr=subprocess.STDOUT)
     try:
+        if startup_only:
+            exercise_startup(proc)
+            print(f"PASS {width}: 首次连接立即打开 USB 菜单、查询当前页面、重载应用与撤销")
+            return
         until(lambda: b"LVGL Thread Started!" in log.read_bytes(), True)
         until(SOCKET.exists, True)
         title = f"^EPass PC {width}x"
@@ -133,12 +157,16 @@ def run(build, width, work):
         print(log.read_text(errors="replace")[-3500:], file=sys.stderr)
         raise
     finally:
+        endpoint = SOCKET.stat() if SOCKET.is_socket() else None
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+            if endpoint and SOCKET.is_socket() and os.path.samestat(endpoint, SOCKET.stat()):
+                SOCKET.unlink()
+            raise
 
 
 if __name__ == "__main__":
@@ -149,5 +177,7 @@ if __name__ == "__main__":
         (data / "app").mkdir(parents=True)
         (data / "dispimg").mkdir()
         shutil.copytree(build_dir / "res/fallback", data / "assets/sample")
-        for panel_width in (360, 720):
-            run(build_dir, panel_width, work_dir)
+        startup_only = "--startup-only" in sys.argv[2:]
+        widths = (360, 720) if (build_dir / "app_pc_360").exists() else (720,)
+        for panel_width in widths:
+            run(build_dir, panel_width, work_dir, startup_only)

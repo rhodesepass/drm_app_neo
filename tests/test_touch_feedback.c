@@ -143,7 +143,8 @@ bool screen_mainmenu_key(uint32_t key) { return false; }
 bool screen_about_key(uint32_t key) { return true; }
 bool screen_confirm_is_shutdown(void) { return false; }
 void screen_confirm_escape(void) {}
-void screen_usbselect_escape(void) {}
+void screen_usbselect_tick(void) {}
+bool screen_usbselect_key(uint32_t key) { (void)key; return false; }
 void screen_confirm_show_shutdown(void (*yes)(void), void (*no)(void)) {}
 int ui_theme_current(void) { return theme; }
 int ui_backend_theme_get(void) { return requested_theme; }

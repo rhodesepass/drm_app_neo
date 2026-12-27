@@ -119,7 +119,8 @@ void apps_autostart_boot(apps_t *apps, char *notice, size_t capacity)
         int index = 0;
         while (index < apps->app_count) {
             const app_entry_t *app = &apps->apps[index];
-            if (app->type == APP_TYPE_BACKGROUND && uuid_compare(&app->uuid, uuid)) break;
+            if (app->type == APP_TYPE_BACKGROUND && !app->usb_mode.hide_from_apps &&
+                uuid_compare(&app->uuid, uuid)) break;
             ++index;
         }
         if (index == apps->app_count) {

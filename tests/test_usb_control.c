@@ -25,8 +25,38 @@ static void reply(int listener, const char *command, const char *response)
     close(fd);
 }
 
+static void check_poll(void)
+{
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+    const char *replies[] = {
+        "OK state=ACTIVE func=demo_1 suspended=0 preferred=mtp plugin=1",
+        "OK state=HANDOFF func=- suspended=0 preferred=mtp plugin=0",
+        "OK func=ble",
+        "OK func=ble plugin=",
+        "OK func=ble plugin=12",
+        "OK func=- plugin=1",
+        "ERR",
+        "OK",
+    };
+    char plugin[32];
+    assert(usb_control_poll(pair[0], plugin, sizeof(plugin)) == 0);
+    for (size_t i = 0; i < sizeof(replies) / sizeof(replies[0]); ++i) {
+        size_t len = strlen(replies[i]);
+        assert(send(pair[1], replies[i], len, 0) == (ssize_t)len);
+        int result = usb_control_poll(pair[0], i < 6 ? plugin : NULL, sizeof(plugin));
+        assert(result == (i < 2 || i == 7 ? 1 : -1));
+        if (i == 0) assert(!strcmp(plugin, "demo_1"));
+        if (i == 1) assert(!*plugin);
+    }
+    close(pair[1]);
+    assert(usb_control_poll(pair[0], plugin, sizeof(plugin)) == -1);
+    close(pair[0]);
+}
+
 int main(void)
 {
+    check_poll();
     char dir[] = "/tmp/epass-usb-XXXXXX";
     assert(USB_CONTROL_PATH[0] == '.' && mkdtemp(dir) && !chdir(dir));
     assert(usb_control_ble_status() == 0);

@@ -103,12 +103,6 @@ build_pc/bench_c8 /tmp/sable.c8 /tmp/lone.c8 --rounds 11 --exact
 普通确认和 USB 用途选择都在右侧触摸条旁纵向排列。确认框默认选中“取消”，USB 只显示当前可用的功能。
 上下滑动在首尾停住，轻触提交当前选择，长按向发起方返回拒绝。
 
-在 ePass Next 上用数据线连接 Linux 电脑，可从插线选单或「设置 → 连接与设备 → USB 模式 → 蓝牙适配器」把低功耗蓝牙交给电脑。请先关闭飞行模式，断开手机蓝牙连接，等待蓝牙空闲。若出现「蓝牙接管失败」，请核对这些条件再重试。
-
-接管期间，状态栏的蓝牙图标旁显示 USB，手机蓝牙管理和擦身通信暂停。要恢复本机蓝牙或开启飞行模式，请在「设置 → 连接与设备 → USB 模式」选择其他模式，或拔下数据线。长按返回只会关闭选单。蓝牙适配器仅对本次连接生效，不改变下次插线时的首选模式。
-
-此选项需要配套的 BMC 固件、提供 `/dev/epass-bmc-hci` 的 D1s 内核驱动和支持 `ble` 的 `usb_aio_handler`。USB 服务通过 [UIX 位图](docs/ipc_reference.md)发布可用模式。旧服务不会显示该选项。Linux PC 构建可运行 `ctest --test-dir build_pc -R 'usb_control|usbselect' --output-on-failure` 验证本地控制通信和无头菜单交互。电脑端驱动识别及实际断连恢复仍需实机验证。
-
 触摸驱动须提供 `BTN_TOUCH`、`ABS_X` 和 `ABS_MISC`，后者 bit0=位置有效、bit1=多点、bit2=取消。
 正常松手可以没有有效位置标志；异常释放、多点、丢帧、断连和动画期间输入会丢弃整次手势。
 按设备名 `CH32 touch slider` 与能力识别，每秒重新发现设备，不依赖 event 编号；旧驱动缺少状态扩展时禁用触摸，不影响按钮。
@@ -126,6 +120,41 @@ tests/run_spine_input_tests.sh build_pc
 实板仍须核验 PG10 上拉/电平、实际滑动方向和关机流程。构建与回放通过不代表已完成实板验证。
 
 播放程序与电子通行证固件一起分发，可在[https://github.com/rhodesepass/buildroot/releases](https://github.com/rhodesepass/buildroot/releases)下载最新固件。
+
+### USB 模式插件
+
+ePass Next 的管理 APP、FIDO 密钥、文件 / MTP 和仅充电由 USB 服务提供。要增加其他模式，先配套更新主界面和支持[插件协议](docs/ipc_reference.md#uix-子模块外部交互会话usb_aio_handler-用)的 `usb_aio_handler`，再安装相应的 `.eppk` 应用包。连接电脑后，在插线选单或「设置 → 连接与设备 → USB 模式」中选择插件。超过六项可继续上下滑动。插件只在本次连接生效，不改变下次插线的首选模式。旧服务仅显示内置项。
+
+- **蓝牙适配器**需要配套的 BMC 固件和提供 `/dev/epass-bmc-hci` 的 D1s 内核驱动。连接 Linux 电脑前请关闭飞行模式，断开手机蓝牙连接，等待蓝牙空闲。若出现「蓝牙接管失败」，请核对这些条件再重试。
+- 接管期间，状态栏的蓝牙图标旁显示 USB，手机蓝牙管理和擦身通信暂停。选择其他 USB 模式或拔下数据线后恢复。长按返回只关闭选单。启动其他前台应用会使主界面退出并结束后台插件。
+- **USB 副屏**在前台运行。退出副屏后返回主界面。
+- 插件可以隐藏普通应用列表入口。要卸载，先退出该模式，在「设置 → 系统维护 → 系统与应用更新」选中系统盘或 SD 卡上安装的应用，再轻触两次确认移除。应用目录重载时，已打开的 USB 选单也会更新。
+
+在版本 2 的 `appconfig.json` 顶层添加 `usb_mode` 对象。以下字段用于一个前台应用，仍需保留普通应用的 `version`、`uuid` 等字段。
+
+```json
+{
+  "type": "fg",
+  "executable": {"file": "usb_display"},
+  "usb_mode": {
+    "id": "display",
+    "name": "USB 副屏",
+    "description": "显示电脑画面，支持触摸条操控鼠标和输入字符。",
+    "exclusive": true,
+    "requires_host": true,
+    "remember": false,
+    "hide_from_apps": true
+  }
+}
+```
+
+每个应用声明一种模式。`id` 必须匹配 `[a-z][a-z0-9_-]{0,30}`，保留 `greeter`、`epass`、`mtp`、`fido`、`charge` 和 `none`。若多个已选用的应用注册同一 ID，冲突项全部隐藏。`name` 为单行文本，`description` 为选中时的说明，两者均非空，UTF-8 长度上限分别为 39 和 383 字节。请用简短说明，避免超出屏幕。
+
+`exclusive`、`requires_host` 和 `remember` 必须取示例中的布尔值。`hide_from_apps` 和 `requires_bmc_hci` 可省略，默认均为 `false`。前者同时禁用普通应用入口、文件关联和开机自启动。后者要求本机 HCI 设备可读写，并在飞行模式开启时阻止启动。
+
+主界面使用包内可执行文件的相对路径，工作目录为应用目录，固定传入一个参数 `--usb`。`type` 为 `fg` 时沿用前台启动流程，为 `bg` 时由主界面管理后台进程组。应用自行取得 USB 控制权并处理退出。安装、卸载或换卡后，由应用目录重扫更新注册信息。
+
+Linux PC 构建可运行 `ctest --test-dir build_pc -R 'usb_control|usb_plugins|usbselect' --output-on-failure`。也可将一个或多个已解包的插件目录传给 `build_pc/test_usbselect`，检查两套主题中的菜单及选择结果。该测试模拟 HCI 可用和 USB 控制回复，检查到启动边界为止，不运行包内程序。电脑端识别和实际断连恢复仍需实机验证。
 
 ## 编译方法
 

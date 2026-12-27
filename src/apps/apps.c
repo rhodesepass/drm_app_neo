@@ -15,6 +15,12 @@
 // 进程启动/IPC 是纯 POSIX 子系统；Windows(PC 交叉编译)下整体 stub，见下方
 // #ifdef _WIN32 分支。这两块只在设备侧重要。
 #ifndef _WIN32
+#ifndef APPSTART_PATH
+#define APPSTART_PATH "/tmp/appstart"
+#endif
+#ifndef APP_BMC_HCI_PATH
+#define APP_BMC_HCI_PATH "/dev/epass-bmc-hci"
+#endif
 #include <signal.h>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -93,18 +99,21 @@ int apps_start_ipc(apps_t *apps) {
     return 0;
 }
 
+static int kill_app_background(int pgid);
+
 int apps_reload(apps_t *apps) {
     pthread_mutex_lock(&apps->scan_lock);
     if (!apps_order_save(apps))
         log_warn("apps_reload: failed to save app order");
     // 重扫会重建整个 apps[] 数组,运行中的后台应用 pid 会被清掉,导致
     // bg_app_check_timer 追踪不到、退出时无法 kill。先按 uuid 快照旧 pid,重扫后回填。
-    struct { uuid_t uuid; int pid; } bg_snapshot[APPS_MAX];
+    struct { uuid_t uuid; int pid; char mode[sizeof(apps->apps[0].usb_mode.id)]; } bg_snapshot[APPS_MAX];
     int bg_count = 0;
     for (int i = 0; i < apps->app_count; i++) {
         if (apps->apps[i].type == APP_TYPE_BACKGROUND && apps->apps[i].pid != -1) {
             bg_snapshot[bg_count].uuid = apps->apps[i].uuid;
             bg_snapshot[bg_count].pid = apps->apps[i].pid;
+            strcpy(bg_snapshot[bg_count].mode, apps->apps[i].usb_mode.id);
             bg_count++;
         }
     }
@@ -124,12 +133,19 @@ int apps_reload(apps_t *apps) {
         if (apps->apps[i].type != APP_TYPE_BACKGROUND)
             continue;
         for (int j = 0; j < bg_count; j++) {
-            if (uuid_compare(&apps->apps[i].uuid, &bg_snapshot[j].uuid)) {
+            if (uuid_compare(&apps->apps[i].uuid, &bg_snapshot[j].uuid) &&
+                !strcmp(apps->apps[i].usb_mode.id, bg_snapshot[j].mode)) {
                 apps->apps[i].pid = bg_snapshot[j].pid;
+                bg_snapshot[j].pid = -1;
                 break;
             }
         }
     }
+
+    // 拔卡或卸载后，旧进程已不再受 apps[] 的后台定时器管理。
+    for (int i = 0; i < bg_count; ++i)
+        if (*bg_snapshot[i].mode && bg_snapshot[i].pid > 0)
+            kill_app_background(bg_snapshot[i].pid);
 
     if (errcnt != 0) {
         log_warn("apps_reload: failed to load apps, error count: %d", errcnt);
@@ -147,8 +163,6 @@ int apps_reload(apps_t *apps) {
     pthread_mutex_unlock(&apps->scan_lock);
     return errcnt;
 }
-
-static int kill_app_background(int pgid);
 
 int apps_destroy(apps_t *apps) {
     prts_timer_cancel(apps->bg_app_check_timer);
@@ -202,7 +216,7 @@ static int launch_app_foreground(const char *basename, const char *working_dir,
         return -1;
     }
 
-    FILE *fp = fopen("/tmp/appstart", "w");
+    FILE *fp = fopen(APPSTART_PATH, "w");
     if (!fp) {
         log_error("unable to write to /tmp/appstart???: %s", strerror(errno));
         return -1;
@@ -315,19 +329,56 @@ static int kill_app_background(int pgid) {
 }
 #endif // _WIN32
 
-bool apps_usb_display_available(void)
+static bool usb_plugin_available(const apps_t *apps, const app_entry_t *app)
 {
-#if !defined(EPASS_PC_TARGET) && !defined(_WIN32) && !EPASS_PLATFORM_F1C && SCREEN_WIDTH == 720
-    return access("/usr/bin/epass-remote-disp", X_OK) == 0;
-#else
+#ifdef _WIN32
     return false;
+#else
+    const usb_plugin_t *mode = &app->usb_mode;
+    if (!mode->id[0] || (mode->requires_bmc_hci && access(APP_BMC_HCI_PATH, R_OK | W_OK)))
+        return false;
+    // 同 ID 的不同包无法通过 status 区分。拒绝冲突，以免目录顺序改变后启动另一应用。
+    for (int i = 0; i < apps->app_count; ++i)
+        if (app != &apps->apps[i] && !strcmp(mode->id, apps->apps[i].usb_mode.id)) return false;
+    char dir[PATH_MAX], executable[PATH_MAX];
+    if (!realpath(app->app_dir, dir) || !realpath(app->executable_path, executable)) return false;
+    size_t n = strlen(dir);
+    return !strncmp(dir, executable, n) && executable[n] == '/' &&
+           path_is_file(executable) && file_exists_executable(executable);
 #endif
 }
 
-int apps_launch_usb_display(void)
+int apps_usb_plugins(apps_t *apps, usb_plugin_t *out, int capacity)
 {
-    if (!apps_usb_display_available()) return -1;
-    return launch_app_foreground("epass-remote-disp", "/usr/bin", "--usb");
+    int count = 0;
+    if (!apps || !out) return 0;
+    for (int i = 0; i < apps->app_count && count < capacity; ++i)
+        if (usb_plugin_available(apps, &apps->apps[i]))
+            out[count++] = apps->apps[i].usb_mode;
+    return count;
+}
+
+int apps_launch_usb_plugin(apps_t *apps, const usb_plugin_t *plugin)
+{
+    if (!apps || !plugin) return -1;
+    for (int i = 0; i < apps->app_count; ++i) {
+        app_entry_t *app = &apps->apps[i];
+        if (!uuid_compare(&app->uuid, &plugin->uuid) || strcmp(app->usb_mode.id, plugin->id) ||
+            !usb_plugin_available(apps, app)) continue;
+        // 保留包内子目录；不能像普通应用一样只取最后一个路径分量。
+        const char *entry = app->executable_path + strlen(app->app_dir);
+        if (*entry == '/') ++entry;
+        if (app->type == APP_TYPE_FOREGROUND)
+            return launch_app_foreground(entry, app->app_dir, "--usb");
+        if (app->type != APP_TYPE_BACKGROUND) return -1;
+        apps_bg_app_check_timer_cb(apps, false);
+        if (app->pid > 0) return -1;
+        int pid = launch_app_background(entry, app->app_dir, "--usb");
+        if (pid <= 0) return -1;
+        app->pid = pid;
+        return 0;
+    }
+    return -1;
 }
 
 int apps_try_launch_by_file(apps_t *apps, const char *working_dir,
@@ -397,7 +448,7 @@ int apps_try_launch_by_index(apps_t *apps, int index) {
     if (index < 0 || index >= apps->app_count)
         return -1;
     app_entry_t *app = &apps->apps[index];
-    if (app->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) {
+    if (app->usb_mode.hide_from_apps || app->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) {
         return -1;
     } else if (app->type == APP_TYPE_FOREGROUND) {
         return launch_app_foreground(path_basename(app->executable_path), app->app_dir, NULL);
@@ -407,7 +458,7 @@ int apps_try_launch_by_index(apps_t *apps, int index) {
 
 bool apps_start_background(app_entry_t *app)
 {
-    if (app->type != APP_TYPE_BACKGROUND) return false;
+    if (app->usb_mode.hide_from_apps || app->type != APP_TYPE_BACKGROUND) return false;
     if (app->pid > 0) return true;
     int pid = launch_app_background(path_basename(app->executable_path), app->app_dir, NULL);
     if (pid <= 0) {
@@ -422,7 +473,7 @@ int apps_toggle_bg_app_by_index(apps_t *apps, int index) {
     if (index < 0 || index >= apps->app_count)
         return -1;
     app_entry_t *app = &apps->apps[index];
-    if (app->type != APP_TYPE_BACKGROUND)
+    if (app->usb_mode.hide_from_apps || app->type != APP_TYPE_BACKGROUND)
         return -1;
     if (app->pid <= 0) return apps_start_background(app) ? 0 : -1;
     return kill_app_background(app->pid);

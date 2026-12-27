@@ -26,6 +26,28 @@ int usb_control_request(const char *command)
     return -1;
 }
 
+int usb_control_poll(int fd, char *plugin, size_t capacity)
+{
+    char reply[256];
+    ssize_t n = recv(fd, reply, sizeof(reply), MSG_DONTWAIT | MSG_TRUNC);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR || errno == EWOULDBLOCK)) return 0;
+    if (n < 2 || n >= (ssize_t)sizeof(reply) || memcmp(reply, "OK", 2)) return -1;
+    reply[n] = '\0';
+    if (!plugin) return n == 2 || reply[2] == ' ' ? 1 : -1;
+    const char *flag = strstr(reply, " plugin=");
+    const char *func = strstr(reply, " func=");
+    if (!flag || !func || !capacity) return -1;
+    flag += strlen(" plugin=");
+    func += strlen(" func=");
+    size_t len = strcspn(func, " ");
+    if (!len || len >= capacity || !*flag || (flag[1] && flag[1] != ' ')) return -1;
+    if (*flag == '0') len = 0;
+    else if (*flag != '1' || *func < 'a' || *func > 'z') return -1;
+    memcpy(plugin, func, len);
+    plugin[len] = '\0';
+    return 1;
+}
+
 int usb_control_ble_status(void)
 {
     int fd = usb_control_request("status");

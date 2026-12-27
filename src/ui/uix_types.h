@@ -23,7 +23,6 @@ typedef enum {
     UIX_USB_CHOICE_EPASS = 1,
     UIX_USB_CHOICE_FIDO = 2,
     UIX_USB_CHOICE_CHARGE_ONLY = 3,
-    UIX_USB_CHOICE_BLE = 4,
     UIX_USB_CHOICE_COUNT,
 } uix_usb_choice_t;
 
@@ -32,6 +31,8 @@ typedef enum {
 #define UIX_USB_SELECT_MANUAL  (1u << 16)
 #define UIX_USB_SELECT_CONNECTED (1u << 17)
 #define UIX_USB_SELECT_BLE_FAILED (1u << 18)
+#define UIX_USB_SELECT_PLUGINS (1u << 19)
+#define UIX_USB_SELECT_PLUGIN_FAILED (1u << 20)
 
 // 外部确认（是/否弹窗）- 请求数据。
 typedef struct {
@@ -40,7 +41,7 @@ typedef struct {
     uint32_t timeout_ms;  // 0 = 不超时（发起方自管）
 } ipc_req_uix_confirm_start_data_t;
 
-// USB 功能选择 - 请求数据。低 5 位为可用模式，8..12 位标记当前模式。
+// 低 4 位为内置模式，8..11 位标记当前内置模式。插件不占 choice 编号。
 typedef struct {
     uint32_t func_mask;
     uint32_t timeout_ms;

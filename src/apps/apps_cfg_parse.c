@@ -10,6 +10,7 @@
 #include <apps/extmap.h>
 #include <dirent.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #ifndef _WIN32
 #include <unistd.h>
@@ -17,6 +18,43 @@
 
 
 static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_source_t source,int index);
+
+static bool parse_usb_mode(app_entry_t *app, cJSON *mode, const char *entry)
+{
+    static const char *reserved[] = {"greeter", "epass", "mtp", "fido", "charge", "none"};
+    const char *id = json_get_string(mode, "id");
+    const char *name = json_get_string(mode, "name");
+    const char *desc = json_get_string(mode, "description");
+    const cJSON *hide = cJSON_GetObjectItem(mode, "hide_from_apps");
+    const cJSON *hci = cJSON_GetObjectItem(mode, "requires_bmc_hci");
+    usb_plugin_t *plugin = &app->usb_mode;
+    if (!cJSON_IsObject(mode) || !id || *id < 'a' || *id > 'z' ||
+        strlen(id) >= sizeof(plugin->id) || id[strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789_-")] ||
+        !name || !*name || strlen(name) >= sizeof(plugin->name) || strpbrk(name, "\r\n\t") ||
+        !desc || !*desc || strlen(desc) >= sizeof(plugin->description) ||
+        !cJSON_IsTrue(cJSON_GetObjectItem(mode, "exclusive")) ||
+        !cJSON_IsTrue(cJSON_GetObjectItem(mode, "requires_host")) ||
+        !cJSON_IsFalse(cJSON_GetObjectItem(mode, "remember")) ||
+        (hide && !cJSON_IsBool(hide)) || (hci && !cJSON_IsBool(hci))) return false;
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i)
+        if (!strcmp(id, reserved[i])) return false;
+
+    // 插件只能引用应用目录内的入口。禁止 join_path 截断后意外落到另一文件。
+    if (*entry == '/' || strlen(app->app_dir) + 1 + strlen(entry) >= sizeof(app->executable_path))
+        return false;
+    for (const char *p = entry; p; ) {
+        if (!strncmp(p, "..", 2) && (!p[2] || p[2] == '/')) return false;
+        p = strchr(p, '/');
+        if (p) ++p;
+    }
+    plugin->uuid = app->uuid;
+    strcpy(plugin->id, id);
+    strcpy(plugin->name, name);
+    strcpy(plugin->description, desc);
+    plugin->hide_from_apps = cJSON_IsTrue(hide);
+    plugin->requires_bmc_hci = cJSON_IsTrue(hci);
+    return true;
+}
 
 int apps_cfg_try_load(apps_t *apps,app_entry_t* app,char * app_dir,app_source_t source,int index){
     int ret = cfg_try_load_inner(apps, app, app_dir, source, index);
@@ -105,11 +143,18 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
         return -1;
     }
 
+    cJSON *mode = cJSON_GetObjectItem(json, "usb_mode");
+    if (mode && !parse_usb_mode(app, mode, exec_file)) {
+        parse_log_file(apps->parse_log_f, app_dir, "usb_mode 配置或入口不合法", PARSE_LOG_ERROR);
+        cJSON_Delete(json);
+        return -1;
+    }
+
     // 构建可执行文件完整路径
     join_path(app->executable_path, sizeof(app->executable_path), app_dir, exec_file);
 
     // 验证可执行文件存在
-    if (!file_exists_readable(app->executable_path)) {
+    if (!file_exists_readable(app->executable_path) || (mode && !path_is_file(app->executable_path))) {
         parse_log_file(apps->parse_log_f, app_dir, "可执行文件不存在", PARSE_LOG_ERROR);
         cJSON_Delete(json);
         return -1;
@@ -119,7 +164,7 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
     /* chmod on an unchanged lower file triggers OverlayFS copy-up. */
     if (access(app->executable_path, X_OK) != 0) {
 #else
-    if (chmod(app->executable_path, 0755) != 0) {
+    if (mode ? !file_exists_executable(app->executable_path) : chmod(app->executable_path, 0755) != 0) {
 #endif
         parse_log_file(apps->parse_log_f, app_dir, "应用入口不可执行", PARSE_LOG_ERROR);
         cJSON_Delete(json);
@@ -150,6 +195,11 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
         return -1;
     }
 
+    if (mode && app->type == APP_TYPE_FOREGROUND_EXTENSION_ONLY) {
+        parse_log_file(apps->parse_log_f, app_dir, "USB 插件需要 fg 或 bg 类型", PARSE_LOG_ERROR);
+        cJSON_Delete(json);
+        return -1;
+    }
     const char* desc = json_get_string(json, "description");
     safe_strcpy(app->description, sizeof(app->description),
                 desc && *desc ? desc : "(无描述)");
@@ -173,7 +223,7 @@ static int cfg_try_load_inner(apps_t *apps,app_entry_t* app,char * app_dir,app_s
 
     // 解析拓展名
     cJSON* extensions_obj = cJSON_GetObjectItem(json, "extensions");
-    if (extensions_obj && cJSON_IsArray(extensions_obj)) {
+    if (!app->usb_mode.hide_from_apps && extensions_obj && cJSON_IsArray(extensions_obj)) {
         for(int i = 0; i < cJSON_GetArraySize(extensions_obj); i++){
             cJSON* extension_obj = cJSON_GetArrayItem(extensions_obj, i);
             if (extension_obj && cJSON_IsString(extension_obj)) {
