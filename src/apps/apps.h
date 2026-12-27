@@ -4,6 +4,8 @@
 #include "apps/apps_types.h"
 
 int apps_init(apps_t *apps,prts_t *prts);
+// UI 转发队列初始化成功后、启动后台应用前调用。
+int apps_start_ipc(apps_t *apps);
 int apps_destroy(apps_t *apps);
 
 // 将只能通过扩展名启动的应用 (APP_TYPE_FOREGROUND_EXTENSION_ONLY) 稳定排到列表末尾，

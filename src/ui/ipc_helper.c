@@ -101,9 +101,14 @@ static void ui_ipc_helper_timer_cb(lv_timer_t *timer){
     }
 }
 
-void ui_ipc_helper_init(){
-    spsc_bq_init(&g_ui_ipc_queue, 10);
+int ui_ipc_helper_init(void){
+    if (spsc_bq_init(&g_ui_ipc_queue, 10) != 0) return -1;
     g_ui_ipc_timer = lv_timer_create(ui_ipc_helper_timer_cb, UI_IPC_HELPER_TIMER_TICK_PERIOD / 1000, NULL);
+    if (!g_ui_ipc_timer) {
+        spsc_bq_destroy(&g_ui_ipc_queue);
+        return -1;
+    }
+    return 0;
 }
 
 void ui_ipc_helper_destroy(){

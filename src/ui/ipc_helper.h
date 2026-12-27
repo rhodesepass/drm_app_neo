@@ -22,6 +22,6 @@ typedef struct {
     bool on_heap;
 } ui_ipc_helper_req_t;
 
-void ui_ipc_helper_init();
+int ui_ipc_helper_init(void);
 void ui_ipc_helper_destroy();
 void ui_ipc_helper_request(ui_ipc_helper_req_t *req);

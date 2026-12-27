@@ -75,6 +75,12 @@ int apps_init(apps_t *apps, prts_t *prts) {
     prts_timer_create(&apps->bg_app_check_timer, 0, APPS_BG_APP_CHECK_PERIOD, -1,
                         apps_bg_app_check_timer_cb, apps);
 
+    atomic_store(&apps->ipc_running, 0);
+    log_info("==> Apps Initalized! %d apps loaded", apps->app_count);
+    return 0;
+}
+
+int apps_start_ipc(apps_t *apps) {
 #ifndef _WIN32
     atomic_store(&apps->ipc_running, 1);
     if (pthread_create(&apps->ipc_thread, NULL, apps_ipc_server_thread, apps) != 0) {
@@ -84,7 +90,6 @@ int apps_init(apps_t *apps, prts_t *prts) {
     }
 #endif
 
-    log_info("==> Apps Initalized! %d apps loaded", apps->app_count);
     return 0;
 }
 
@@ -165,8 +170,8 @@ int apps_destroy(apps_t *apps) {
         }
     }
 
-    atomic_store(&apps->ipc_running, 0);
-    pthread_join(apps->ipc_thread, NULL);
+    if (atomic_exchange(&apps->ipc_running, 0))
+        pthread_join(apps->ipc_thread, NULL);
 #endif
     if (apps->parse_log_f)
         fclose(apps->parse_log_f);
